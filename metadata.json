@@ -1,0 +1,6 @@
+{
+  "name": "TXB Studio",
+  "description": "Extract and convert game texture archive (.txb) images including DDS, DXT1/3/5, PS2 TIM2/CSM1, and PSP swizzled formats to lossless PNG.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}

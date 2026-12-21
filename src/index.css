@@ -1,0 +1,83 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --color-canvas: #0B0D10;
+  --color-panel: #101318;
+  --color-surface: #14181F;
+  --color-surface-hover: #191E27;
+  --color-line: #232934;
+  --color-line-strong: #2E3645;
+  --color-ink: #E6EAF0;
+  --color-ink-muted: #8B95A5;
+  --color-ink-dim: #626C7D;
+  --color-accent: #3B82F6;
+  --color-accent-hover: #60A5FA;
+  --color-ok: #10B981;
+  --color-warn: #F59E0B;
+  --color-err: #EF4444;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    letter-spacing: 0.01em;
+    -webkit-font-smoothing: antialiased;
+    color-scheme: dark;
+  }
+
+  * {
+    border-color: var(--color-line);
+  }
+}
+
+.checker-bg {
+  background-color: #161A21;
+  background-image:
+    linear-gradient(45deg, #222732 25%, transparent 25%),
+    linear-gradient(-45deg, #222732 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #222732 75%),
+    linear-gradient(-45deg, transparent 75%, #222732 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+}
+
+.matte-dark {
+  background-color: #090B0E;
+}
+
+.matte-light {
+  background-color: #E5E8EC;
+}
+
+.matte-magenta {
+  background-color: #FF00FF;
+}
+
+.pixelated {
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+
+/* Subtle dark scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #0B0D10;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #232934;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #2E3645;
+}
