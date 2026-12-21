@@ -1,7 +1,7 @@
 import React from 'react';
 import { FolderOpen } from 'lucide-react';
 
-export type ActiveView = 'extractor' | 'formats';
+export type ActiveView = 'extractor' | 'viewer' | 'formats';
 
 interface TopBarProps {
   activeView: ActiveView;
@@ -43,6 +43,17 @@ export const TopBar: React.FC<TopBarProps> = ({
           }`}
         >
           Extractor
+        </button>
+        <button
+          type="button"
+          onClick={() => onChangeView('viewer')}
+          className={`py-1 whitespace-nowrap shrink-0 transition-colors border-b cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent ${
+            activeView === 'viewer'
+              ? 'text-ink border-accent'
+              : 'text-ink-muted border-transparent hover:text-ink'
+          }`}
+        >
+          3D Viewer
         </button>
         <button
           type="button"

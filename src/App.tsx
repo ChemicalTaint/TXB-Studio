@@ -19,15 +19,72 @@ import {
   generatePspSwizzledSampleTxb,
 } from './lib/samples';
 import { downloadTextureAsPng, downloadTexturesAsZip } from './lib/exporter';
+import {
+  MeshProbeParams,
+  ModelArchive,
+  ViewerSettings,
+} from './types/models';
+import {
+  buildSubMeshGeometryData,
+  isModelFilename,
+  parseModelArchive,
+} from './lib/modelParser';
+import { autoAssignMaterialSlots, computeModelLinks } from './lib/modelLinker';
+import { generatePairedGunValkyrieSample } from './lib/modelSample';
 import { ActiveView, TopBar } from './components/TopBar';
 import { DropZone, SampleKey } from './components/DropZone';
 import { WorkspaceToolbar } from './components/WorkspaceToolbar';
 import { TextureCard } from './components/TextureCard';
 import { InspectorPanel, InspectorTab } from './components/InspectorPanel';
 import { FormatsView } from './components/FormatsView';
+import { ModelViewerView } from './components/ModelViewerView';
 import { Toast, ToastMessage } from './components/Toast';
 
 const PREFS_KEY = 'txb-studio-prefs-v1';
+const VIEWER_PREFS_KEY = 'txb-studio-viewer-prefs-v2';
+
+const DEFAULT_VIEWER_SETTINGS: ViewerSettings = {
+  shadingMode: 'textured',
+  wireframeOverlay: false,
+  texturesEnabled: true,
+  flipUvY: false,
+  doubleSided: true,
+  alphaCutout: false,
+  modelAxis: 'yup',
+  showGrid: true,
+  showAxes: true,
+  dockCollapsed: false,
+  drawerOpen: true,
+};
+
+function loadViewerSettings(): ViewerSettings {
+  try {
+    const raw = localStorage.getItem(VIEWER_PREFS_KEY);
+    if (!raw) return DEFAULT_VIEWER_SETTINGS;
+    const p = JSON.parse(raw) as Partial<ViewerSettings>;
+    return {
+      shadingMode:
+        p.shadingMode === 'clay' || p.shadingMode === 'wireframe' || p.shadingMode === 'textured'
+          ? p.shadingMode
+          : 'textured',
+      wireframeOverlay: typeof p.wireframeOverlay === 'boolean' ? p.wireframeOverlay : false,
+      texturesEnabled: typeof p.texturesEnabled === 'boolean' ? p.texturesEnabled : true,
+      flipUvY: typeof p.flipUvY === 'boolean' ? p.flipUvY : false,
+      doubleSided: typeof p.doubleSided === 'boolean' ? p.doubleSided : true,
+      alphaCutout: typeof p.alphaCutout === 'boolean' ? p.alphaCutout : false,
+      modelAxis:
+        p.modelAxis === 'yup' || p.modelAxis === 'zup_neg' || p.modelAxis === 'zup_pos'
+          ? p.modelAxis
+          : 'yup',
+      showGrid: typeof p.showGrid === 'boolean' ? p.showGrid : true,
+      showAxes: typeof p.showAxes === 'boolean' ? p.showAxes : true,
+      dockCollapsed: typeof p.dockCollapsed === 'boolean' ? p.dockCollapsed : false,
+      drawerOpen: typeof p.drawerOpen === 'boolean' ? p.drawerOpen : true,
+    };
+  } catch {
+    return DEFAULT_VIEWER_SETTINGS;
+  }
+}
 
 const DEFAULT_PREFS: UIPreferences = {
   matteMode: 'checker',
@@ -68,6 +125,10 @@ export default function App() {
   const [activeView, setActiveView] = useState<ActiveView>('extractor');
   const [archives, setArchives] = useState<SourceArchive[]>([]);
   const [textures, setTextures] = useState<TextureEntry[]>([]);
+  const [models, setModels] = useState<ModelArchive[]>([]);
+  const [activeModelId, setActiveModelId] = useState<string | null>(null);
+  const [slotMaps, setSlotMaps] = useState<Record<string, Record<number, string | null>>>({});
+  const [viewerSettings, setViewerSettings] = useState<ViewerSettings>(loadViewerSettings);
   const [activeArchiveId, setActiveArchiveId] = useState<string>('all');
   const [activeTextureId, setActiveTextureId] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('preview');
@@ -94,9 +155,59 @@ export default function App() {
   }, [prefs]);
 
   useEffect(() => {
+    try {
+      localStorage.setItem(VIEWER_PREFS_KEY, JSON.stringify(viewerSettings));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [viewerSettings]);
+
+  const modelLinks = useMemo(
+    () => computeModelLinks(models, archives),
+    [models, archives]
+  );
+
+  // Auto-assign matched TXB textures whenever new models or archives arrive
+  useEffect(() => {
+    if (models.length === 0) return;
+    const validIds = new Set(textures.map((t) => t.id));
+    setSlotMaps((prev) => {
+      let changed = false;
+      const next: Record<string, Record<number, string | null>> = {};
+      for (const m of models) {
+        const current = prev[m.id] ?? {};
+        // Prune dangling texture IDs if an archive/texture was removed
+        const cleaned: Record<number, string | null> = {};
+        for (const [k, v] of Object.entries(current)) {
+          const slot = Number(k);
+          if (v !== null && !validIds.has(v)) {
+            changed = true;
+            continue;
+          }
+          cleaned[slot] = v;
+        }
+        const assigned = autoAssignMaterialSlots(m, modelLinks[m.id], textures, cleaned);
+        if (
+          Object.keys(assigned).length !== Object.keys(current).length ||
+          Object.entries(assigned).some(([k, v]) => current[Number(k)] !== v)
+        ) {
+          changed = true;
+        }
+        next[m.id] = assigned;
+      }
+      return changed ? next : prev;
+    });
+  }, [models, modelLinks, textures]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput =
+        target && (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA');
       if (e.key === 'Escape' && activeView === 'formats') {
         setActiveView('extractor');
+      } else if (!inInput && activeView === 'viewer' && (e.key === 'h' || e.key === 'H')) {
+        setViewerSettings((s) => ({ ...s, dockCollapsed: !s.dockCollapsed }));
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -104,62 +215,103 @@ export default function App() {
   }, [activeView]);
 
   const ingestBuffers = useCallback(
-    async (items: { name: string; buffer: ArrayBuffer; isSample?: boolean }[]) => {
+    async (
+      items: { name: string; buffer: ArrayBuffer; isSample?: boolean }[],
+      preferredView?: ActiveView
+    ) => {
       if (items.length === 0) return;
       setIsProcessing(true);
-      setActiveView('extractor');
       try {
+        const texItems = items.filter((i) => !isModelFilename(i.name));
+        const mdlItems = items.filter((i) => isModelFilename(i.name));
+
         const addedArchives: SourceArchive[] = [];
         const addedTextures: TextureEntry[] = [];
-        for (const item of items) {
+        for (const item of texItems) {
           const parsed = await parseArchiveBuffer(item.name, item.buffer, item.isSample);
           addedArchives.push(parsed.archive);
           addedTextures.push(...parsed.textures);
         }
 
-        setArchives((prev) => [...prev, ...addedArchives]);
-        setTextures((prev) => [...prev, ...addedTextures]);
-
-        const latestArchive = addedArchives[addedArchives.length - 1];
-        if (items.length === 1) {
-          setActiveArchiveId(latestArchive.id);
-        } else {
-          setActiveArchiveId('all');
+        const addedModels: ModelArchive[] = [];
+        for (const item of mdlItems) {
+          const parsedModel = await parseModelArchive(item.name, item.buffer, item.isSample);
+          addedModels.push(parsedModel);
         }
 
-        const firstTex = addedTextures[0];
-        if (firstTex) {
-          setActiveTextureId(firstTex.id);
-          if (firstTex.status === 'fallback') {
-            setPrefs((p) => ({ ...p, inspectorOpen: true }));
-            setInspectorTab('overrides');
+        if (addedArchives.length > 0) {
+          setArchives((prev) => [...prev, ...addedArchives]);
+          setTextures((prev) => [...prev, ...addedTextures]);
+
+          const latestArchive = addedArchives[addedArchives.length - 1];
+          if (texItems.length === 1) {
+            setActiveArchiveId(latestArchive.id);
           } else {
-            setInspectorTab('preview');
+            setActiveArchiveId('all');
+          }
+
+          const firstTex = addedTextures[0];
+          if (firstTex) {
+            setActiveTextureId(firstTex.id);
+            if (firstTex.status === 'fallback') {
+              setPrefs((p) => ({ ...p, inspectorOpen: true }));
+              setInspectorTab('overrides');
+            } else {
+              setInspectorTab('preview');
+            }
           }
         }
 
-        const fallbackCount = addedTextures.filter((t) => t.status === 'fallback').length;
-        if (fallbackCount > 0 && fallbackCount === addedTextures.length) {
-          showToast(
-            'err',
-            `No standard header matched in ${latestArchive.name}. Opened in Manual Overrides.`
-          );
-        } else {
+        if (addedModels.length > 0) {
+          setModels((prev) => [...prev, ...addedModels]);
+          const preferredModel =
+            addedModels.find((m) => m.kind === 'mdb' || m.kind === 'obj') ??
+            addedModels[addedModels.length - 1];
+          setActiveModelId(preferredModel.id);
+        }
+
+        if (preferredView) {
+          setActiveView(preferredView);
+        } else if (addedModels.length > 0 && addedArchives.length === 0) {
+          setActiveView('viewer');
+        } else if (addedArchives.length > 0 && addedModels.length === 0 && activeView !== 'viewer') {
+          setActiveView('extractor');
+        }
+
+        if (addedModels.length > 0 && addedArchives.length > 0) {
           showToast(
             'ok',
-            `Extracted ${addedTextures.length} texture${
-              addedTextures.length === 1 ? '' : 's'
-            } from ${addedArchives.length} file${addedArchives.length === 1 ? '' : 's'}.`
+            `Loaded ${addedModels.length} model${addedModels.length === 1 ? '' : 's'} and ${addedTextures.length} texture${addedTextures.length === 1 ? '' : 's'}.`
           );
+        } else if (addedModels.length > 0) {
+          showToast(
+            'ok',
+            `Loaded ${addedModels.length} model${addedModels.length === 1 ? '' : 's'} in 3D Viewer.`
+          );
+        } else if (addedArchives.length > 0) {
+          const fallbackCount = addedTextures.filter((t) => t.status === 'fallback').length;
+          if (fallbackCount > 0 && fallbackCount === addedTextures.length) {
+            showToast(
+              'err',
+              `No standard header matched in ${addedArchives[addedArchives.length - 1].name}. Opened in Manual Overrides.`
+            );
+          } else {
+            showToast(
+              'ok',
+              `Extracted ${addedTextures.length} texture${
+                addedTextures.length === 1 ? '' : 's'
+              } from ${addedArchives.length} file${addedArchives.length === 1 ? '' : 's'}.`
+            );
+          }
         }
       } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Failed to parse archive.';
+        const msg = err instanceof Error ? err.message : 'Failed to parse file.';
         showToast('err', msg);
       } finally {
         setIsProcessing(false);
       }
     },
-    [showToast]
+    [activeView, showToast]
   );
 
   const handleFilesSelected = useCallback(
@@ -191,9 +343,133 @@ export default function App() {
           : sample === 'ps2'
           ? generatePs2Tim2SampleTxb()
           : generatePspSwizzledSampleTxb();
-      await ingestBuffers([{ ...generated, isSample: true }]);
+      await ingestBuffers([{ ...generated, isSample: true }], 'extractor');
     },
     [ingestBuffers]
+  );
+
+  const handleLoadPairedSample = useCallback(async () => {
+    const paired = generatePairedGunValkyrieSample();
+    await ingestBuffers(
+      [
+        { ...paired.textures, isSample: true },
+        { ...paired.model, isSample: true },
+      ],
+      'viewer'
+    );
+  }, [ingestBuffers]);
+
+  const handleRemoveModel = useCallback(
+    (modelId: string) => {
+      setModels((prev) => {
+        const next = prev.filter((m) => m.id !== modelId);
+        if (activeModelId === modelId) {
+          setActiveModelId(next[0]?.id ?? null);
+        }
+        return next;
+      });
+      setSlotMaps((prev) => {
+        const next = { ...prev };
+        delete next[modelId];
+        return next;
+      });
+    },
+    [activeModelId]
+  );
+
+  const handleAssignSlot = useCallback(
+    (modelId: string, slot: number, textureId: string | null) => {
+      setSlotMaps((prev) => ({
+        ...prev,
+        [modelId]: {
+          ...(prev[modelId] ?? {}),
+          [slot]: textureId,
+        },
+      }));
+    },
+    []
+  );
+
+  const handleAssignAllSlots = useCallback(
+    (modelId: string, textureId: string | null) => {
+      const model = models.find((m) => m.id === modelId);
+      if (!model) return;
+      const nextMap: Record<number, string | null> = {};
+      for (const sub of model.subMeshes) {
+        nextMap[sub.materialSlot] = textureId;
+      }
+      setSlotMaps((prev) => ({ ...prev, [modelId]: nextMap }));
+    },
+    [models]
+  );
+
+  const handleAutoMatchSlots = useCallback(
+    (modelId: string) => {
+      const model = models.find((m) => m.id === modelId);
+      if (!model) return;
+      const assigned = autoAssignMaterialSlots(model, modelLinks[modelId], textures, {});
+      setSlotMaps((prev) => ({ ...prev, [modelId]: assigned }));
+      showToast('ok', `Auto-matched material slots for ${model.name}.`);
+    },
+    [modelLinks, models, showToast, textures]
+  );
+
+  const handleUpdateSubMeshProbe = useCallback(
+    (modelId: string, subMeshId: string, patch: Partial<MeshProbeParams>) => {
+      setModels((prev) =>
+        prev.map((m) => {
+          if (m.id !== modelId) return m;
+          return {
+            ...m,
+            subMeshes: m.subMeshes.map((sub) => {
+              if (sub.id !== subMeshId) return sub;
+              const nextProbe: MeshProbeParams = { ...sub.probe, ...patch };
+              const built = buildSubMeshGeometryData(m.buffer, nextProbe);
+              return {
+                ...sub,
+                probe: nextProbe,
+                vertexCount: built.vertexCount,
+                triangleCount: built.triangleCount,
+                bounds: built.bounds,
+                status: built.warning ? 'warning' : 'ok',
+                statusNote: built.warning,
+                isModified: true,
+              };
+            }),
+          };
+        })
+      );
+    },
+    []
+  );
+
+  const handleResetSubMeshProbe = useCallback(
+    (modelId: string, subMeshId: string) => {
+      setModels((prev) =>
+        prev.map((m) => {
+          if (m.id !== modelId) return m;
+          return {
+            ...m,
+            subMeshes: m.subMeshes.map((sub) => {
+              if (sub.id !== subMeshId) return sub;
+              const built = buildSubMeshGeometryData(m.buffer, sub.autoProbe);
+              return {
+                ...sub,
+                probe: { ...sub.autoProbe },
+                vertexCount: built.vertexCount,
+                triangleCount: built.triangleCount,
+                bounds: built.bounds,
+                status: built.warning ? 'warning' : m.isSample ? 'ok' : 'probe',
+                statusNote: built.warning,
+                isModified: false,
+              };
+            }),
+          };
+        })
+      );
+      showToast('ok', 'Reset probe parameters to auto-detected values.');
+    },
+    [showToast]
   );
 
   const handleRemoveArchive = useCallback(
@@ -429,7 +705,7 @@ export default function App() {
 
   // Global drag-and-drop when workspace already has files
   const handleWindowDragOver = (e: React.DragEvent) => {
-    if (archives.length === 0) return;
+    if (archives.length === 0 || activeView === 'viewer') return;
     e.preventDefault();
     setWindowDragging(true);
   };
@@ -441,7 +717,7 @@ export default function App() {
   };
 
   const handleWindowDrop = (e: React.DragEvent) => {
-    if (archives.length === 0) return;
+    if (archives.length === 0 || activeView === 'viewer') return;
     e.preventDefault();
     setWindowDragging(false);
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
@@ -451,7 +727,9 @@ export default function App() {
 
   return (
     <div
-      className="min-h-screen flex flex-col bg-canvas text-ink"
+      className={`flex flex-col bg-canvas text-ink ${
+        activeView === 'viewer' ? 'h-screen overflow-hidden' : 'min-h-screen'
+      }`}
       onDragOver={handleWindowDragOver}
       onDragLeave={handleWindowDragLeave}
       onDrop={handleWindowDrop}
@@ -480,6 +758,30 @@ export default function App() {
 
       {activeView === 'formats' ? (
         <FormatsView onBack={() => setActiveView('extractor')} />
+      ) : activeView === 'viewer' ? (
+        <ModelViewerView
+          models={models}
+          activeModelId={activeModelId}
+          onSelectModel={setActiveModelId}
+          onRemoveModel={handleRemoveModel}
+          archives={archives}
+          textures={textures}
+          links={modelLinks}
+          slotMaps={slotMaps}
+          onAssignSlot={handleAssignSlot}
+          onAssignAllSlots={handleAssignAllSlots}
+          onAutoMatchSlots={handleAutoMatchSlots}
+          onUpdateSubMeshProbe={handleUpdateSubMeshProbe}
+          onResetSubMeshProbe={handleResetSubMeshProbe}
+          settings={viewerSettings}
+          onUpdateSettings={(patch) =>
+            setViewerSettings((prev) => ({ ...prev, ...patch }))
+          }
+          onOpenFiles={handleOpenFilePicker}
+          onLoadPairedSample={handleLoadPairedSample}
+          onFilesDropped={handleFilesSelected}
+          onToast={showToast}
+        />
       ) : archives.length === 0 ? (
         <DropZone
           onFilesSelected={handleFilesSelected}
@@ -612,7 +914,7 @@ export default function App() {
               Drop files to add them to your session
             </p>
             <p className="mt-1 text-xs font-mono text-ink-muted">
-              .txb · .tm2 · .dds · .gim · .bin
+              .txb · .mdb · .mtb · .tm2 · .dds · .gim · .bin
             </p>
           </div>
         </div>

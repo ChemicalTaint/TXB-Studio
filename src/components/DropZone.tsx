@@ -81,7 +81,7 @@ export const DropZone: React.FC<DropZoneProps> = ({
             : 'Drop .txb files here or click to browse'}
         </p>
         <p className="mt-2 text-xs font-mono text-ink-muted">
-          .txb · .tm2 · .dds · .gim · .bin · multiple files supported
+          .txb · .mdb · .mtb · .tm2 · .dds · .gim · .bin · multiple files supported
         </p>
       </div>
 
