@@ -12,7 +12,11 @@ import {
   Maximize2,
   PanelRightClose,
   PanelRightOpen,
+  Pause,
+  Play,
+  Repeat,
   RotateCcw,
+  Square,
   Trash2,
   Upload,
 } from 'lucide-react';
@@ -22,15 +26,16 @@ import {
   MeshTopology,
   ModelArchive,
   PairedLinkInfo,
+  QuatOrder,
   ViewerSettings,
   ViewerShadingMode,
 } from '../types/models';
 import { SourceArchive, TextureEntry } from '../types/txb';
 import { formatBytes, formatHexOffset } from '../lib/parsers';
-import { formatModelDiagnosticHex } from '../lib/modelParser';
+import { formatModelDiagnosticHex, formatMtbDiagnosticHex } from '../lib/modelParser';
 import { ModelViewport3D } from './ModelViewport3D';
 
-type DrawerTab = 'models' | 'slots' | 'probe';
+type DrawerTab = 'models' | 'slots' | 'anim' | 'probe';
 
 interface ModelViewerViewProps {
   models: ModelArchive[];
@@ -89,7 +94,18 @@ export const ModelViewerView: React.FC<ModelViewerViewProps> = ({
   const [hiddenSubMeshIds, setHiddenSubMeshIds] = useState<Set<string>>(() => new Set());
   const [frameSignal, setFrameSignal] = useState(0);
   const [copiedHex, setCopiedHex] = useState(false);
+  const [copiedMtbHex, setCopiedMtbHex] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
+
+  // Animation playback state (MTNB companion clips)
+  const [manualMtbId, setManualMtbId] = useState<string | null>(null);
+  const [activeClipIndex, setActiveClipIndex] = useState<number | null>(null);
+  const [isAnimPlaying, setIsAnimPlaying] = useState(false);
+  const [animLoop, setAnimLoop] = useState(true);
+  const [animSpeed, setAnimSpeed] = useState<number>(1);
+  const [quatOrder, setQuatOrder] = useState<QuatOrder>('auto');
+  const [animFrame, setAnimFrame] = useState(0);
+  const [seekRequest, setSeekRequest] = useState<{ frame: number; token: number } | null>(null);
 
   const activeModel = useMemo(
     () => models.find((m) => m.id === activeModelId) ?? models[0] ?? null,
@@ -117,6 +133,77 @@ export const ModelViewerView: React.FC<ModelViewerViewProps> = ({
 
   const activeLink = activeModel ? links[activeModel.id] : undefined;
   const activeSlotMap = activeModel ? slotMaps[activeModel.id] ?? {} : {};
+
+  // Available MTNB animation banks loaded in the session
+  const mtbModels = useMemo(
+    () => models.filter((m) => m.motionClips && m.motionClips.length > 0),
+    [models]
+  );
+
+  // Active MTB paired to the current 3D model (manual override > exact/normalized companion > null)
+  const linkedMtb = useMemo(() => {
+    if (!activeModel) return null;
+    if (activeModel.motionClips && activeModel.motionClips.length > 0) return activeModel;
+    if (manualMtbId) {
+      const found = mtbModels.find((m) => m.id === manualMtbId);
+      if (found) return found;
+    }
+    if (activeLink?.companionModelId) {
+      const comp = mtbModels.find((m) => m.id === activeLink.companionModelId);
+      if (comp) return comp;
+    }
+    return null;
+  }, [activeModel, activeLink, manualMtbId, mtbModels]);
+
+  const availableClips = useMemo(() => linkedMtb?.motionClips ?? [], [linkedMtb]);
+
+  const activeClip = useMemo(() => {
+    if (activeClipIndex === null) return null;
+    return availableClips.find((c) => c.index === activeClipIndex) ?? null;
+  }, [availableClips, activeClipIndex]);
+
+  const activeClipTotalFrames = Math.max(
+    1,
+    activeClip?.decoded?.totalFrames ?? activeClip?.durationFrames ?? 1
+  );
+  const activeClipFps =
+    activeClip && activeClip.fps > 0 && activeClip.fps <= 240 ? activeClip.fps : 30;
+
+  // Reset clip selection when switching to a different model without matching MTB
+  useEffect(() => {
+    if (activeClipIndex !== null && !availableClips.some((c) => c.index === activeClipIndex)) {
+      setActiveClipIndex(null);
+      setIsAnimPlaying(false);
+      setAnimFrame(0);
+    }
+  }, [activeModel?.id, availableClips, activeClipIndex]);
+
+  const handleSelectAndPlayClip = (clipIndex: number, autoPlay = true) => {
+    setActiveClipIndex(clipIndex);
+    setAnimFrame(0);
+    setSeekRequest((prev) => ({ frame: 0, token: (prev?.token ?? 0) + 1 }));
+    setIsAnimPlaying(autoPlay);
+  };
+
+  const handleStopToBindPose = () => {
+    setIsAnimPlaying(false);
+    setActiveClipIndex(null);
+    setAnimFrame(0);
+    setSeekRequest((prev) => ({ frame: 0, token: (prev?.token ?? 0) + 1 }));
+  };
+
+  const handleCopyMtbHex = async () => {
+    if (!linkedMtb) return;
+    const text = formatMtbDiagnosticHex(linkedMtb, activeClipIndex ?? 0, quatOrder);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedMtbHex(true);
+      onToast('ok', `Copied MTB header & track hex for ${linkedMtb.name}`);
+      window.setTimeout(() => setCopiedMtbHex(false), 2000);
+    } catch {
+      onToast('err', 'Clipboard access was blocked by the browser.');
+    }
+  };
 
   const linkedArchives = useMemo(() => {
     if (!activeLink) return [];
@@ -260,7 +347,7 @@ export const ModelViewerView: React.FC<ModelViewerViewProps> = ({
           </div>
 
           <p className="mt-5 text-[11px] font-mono text-ink-dim">
-            Accepts .mdb · .mtb · .txb · .obj (processed locally in browser)
+            Accepts .mdb · .mdp · .mtb · .txb · .obj (processed locally in browser)
           </p>
         </div>
       </main>
@@ -323,18 +410,42 @@ export const ModelViewerView: React.FC<ModelViewerViewProps> = ({
                   </thead>
                   <tbody>
                     {activeModel.motionClips.map((c) => (
-                      <tr key={c.index} className="border-b border-line/60 text-ink-muted">
-                        <td className="py-1.5 pr-3 text-ink">#{String(c.index).padStart(2, '0')}</td>
+                      <tr
+                        key={c.index}
+                        onClick={() => {
+                          if (!activeLink?.companionModelId) return;
+                          setManualMtbId(activeModel.id);
+                          onSelectModel(activeLink.companionModelId);
+                          setDrawerTab('anim');
+                          handleSelectAndPlayClip(c.index, true);
+                        }}
+                        className={`border-b border-line/60 text-ink-muted ${
+                          activeLink?.companionModelId
+                            ? 'hover:bg-surface-hover cursor-pointer'
+                            : ''
+                        }`}
+                      >
+                        <td className="py-1.5 pr-3 text-ink inline-flex items-center gap-1.5">
+                          {activeLink?.companionModelId && (
+                            <Play className="w-3 h-3 text-accent shrink-0" aria-hidden="true" />
+                          )}
+                          #{String(c.index).padStart(2, '0')}
+                        </td>
                         <td className="py-1.5 pr-3">{formatHexOffset(c.dataOffset)}</td>
                         <td className="py-1.5 pr-3">{formatHexOffset(c.tableOffset)}</td>
                         <td className="py-1.5 pr-3">{c.nodeCount}</td>
-                        <td className="py-1.5 pr-3">{c.durationFrames}</td>
+                        <td className="py-1.5 pr-3">{c.decoded?.totalFrames ?? c.durationFrames}</td>
                         <td className="py-1.5">{c.fps}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
+              {activeLink?.companionModelId && (
+                <p className="mt-3 text-[11px] text-ink-dim">
+                  Click any clip row above to open {activeLink.companionName} and preview it on a loop.
+                </p>
+              )}
             </div>
           </div>
         ) : (
@@ -350,6 +461,14 @@ export const ModelViewerView: React.FC<ModelViewerViewProps> = ({
             setActiveSubMeshId(id);
             setDrawerTab('probe');
           }}
+          activeClip={activeClip}
+          isPlaying={isAnimPlaying}
+          loop={animLoop}
+          playbackSpeed={animSpeed}
+          quatOrder={quatOrder}
+          seekRequest={seekRequest}
+          onFrameChange={setAnimFrame}
+          onPlaybackEnded={() => setIsAnimPlaying(false)}
         />
         )}
 
@@ -545,6 +664,45 @@ export const ModelViewerView: React.FC<ModelViewerViewProps> = ({
                   <Grid className="w-3 h-3" aria-hidden="true" />
                   Grid
                 </button>
+
+                {availableClips.length > 0 && (
+                  <div className="flex border border-line bg-canvas">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!activeClip) {
+                          handleSelectAndPlayClip(availableClips[0].index, true);
+                        } else {
+                          setIsAnimPlaying((p) => !p);
+                        }
+                      }}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                        isAnimPlaying
+                          ? 'bg-accent text-white'
+                          : 'text-ink-muted hover:text-ink'
+                      }`}
+                    >
+                      {isAnimPlaying ? (
+                        <Pause className="w-3 h-3" aria-hidden="true" />
+                      ) : (
+                        <Play className="w-3 h-3" aria-hidden="true" />
+                      )}
+                      {activeClip
+                        ? `Clip #${String(activeClip.index).padStart(2, '0')}`
+                        : 'Play Anim'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setAnimLoop((l) => !l)}
+                      title={animLoop ? 'Loop enabled' : 'Loop disabled'}
+                      className={`px-2 py-1.5 border-l border-line transition-colors cursor-pointer ${
+                        animLoop ? 'text-accent bg-surface-hover' : 'text-ink-dim hover:text-ink'
+                      }`}
+                    >
+                      <Repeat className="w-3 h-3" aria-hidden="true" />
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -593,11 +751,12 @@ export const ModelViewerView: React.FC<ModelViewerViewProps> = ({
           </div>
 
           {/* Drawer Tabs */}
-          <div className="grid grid-cols-3 border-b border-line bg-canvas shrink-0">
+          <div className="grid grid-cols-4 border-b border-line bg-canvas shrink-0">
             {(
               [
                 { id: 'models', label: 'Models' },
                 { id: 'slots', label: 'Slots' },
+                { id: 'anim', label: 'Anim' },
                 { id: 'probe', label: 'Probe' },
               ] as { id: DrawerTab; label: string }[]
             ).map((tab) => (
@@ -714,9 +873,13 @@ export const ModelViewerView: React.FC<ModelViewerViewProps> = ({
                   <button
                     type="button"
                     onClick={() => onAutoMatchSlots(activeModel.id)}
-                    disabled={linkedTextures.length === 0}
+                    disabled={
+                      linkedTextures.length === 0 &&
+                      !(archives.length === 1 && /\.txb$/i.test(archives[0].name) && textures.length > 0)
+                    }
                     className={`px-2.5 py-1 text-[10.5px] font-medium border shrink-0 whitespace-nowrap ${
-                      linkedTextures.length === 0
+                      linkedTextures.length === 0 &&
+                      !(archives.length === 1 && /\.txb$/i.test(archives[0].name) && textures.length > 0)
                         ? 'border-line text-ink-dim cursor-not-allowed'
                         : 'border-line-strong bg-canvas text-ink hover:border-accent cursor-pointer'
                     }`}
@@ -885,6 +1048,296 @@ export const ModelViewerView: React.FC<ModelViewerViewProps> = ({
                       No TXB textures loaded yet. Open a matching <span className="font-mono">.txb</span> file to map textures live onto this model.
                     </p>
                   </div>
+                )}
+              </>
+            )}
+
+            {/* TAB: ANIMATIONS (MTNB MOTION BANK) */}
+            {drawerTab === 'anim' && (
+              <>
+                <div className="flex items-center justify-between gap-2 pb-2 border-b border-line">
+                  <div className="min-w-0">
+                    <div className="text-[11px] font-medium text-ink truncate">
+                      {linkedMtb ? `${linkedMtb.name}` : 'No MTB bank linked'}
+                    </div>
+                    <div className="text-[10.5px] font-mono text-ink-dim tabular-nums">
+                      {linkedMtb
+                        ? `${availableClips.length} clip${availableClips.length === 1 ? '' : 's'} · ${activeModel.skeletonNodes?.length ?? 0} rigged nodes`
+                        : 'Load a matching .mtb file to animate'}
+                    </div>
+                  </div>
+                  {linkedMtb && (
+                    <button
+                      type="button"
+                      onClick={handleCopyMtbHex}
+                      className="inline-flex items-center gap-1 px-2 py-1 text-[10.5px] font-mono border border-line-strong bg-canvas text-ink hover:border-accent transition-colors cursor-pointer shrink-0 whitespace-nowrap"
+                    >
+                      {copiedMtbHex ? (
+                        <>
+                          <Check className="w-3 h-3 text-ok" aria-hidden="true" />
+                          Copied
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3 h-3" aria-hidden="true" />
+                          Copy MTB Hex
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+
+                {mtbModels.length > 1 && (
+                  <label className="flex flex-col gap-1 text-[11px] text-ink-muted">
+                    Motion Bank Source
+                    <select
+                      value={linkedMtb?.id ?? ''}
+                      onChange={(e) => {
+                        setManualMtbId(e.target.value || null);
+                        setActiveClipIndex(null);
+                        setIsAnimPlaying(false);
+                        setAnimFrame(0);
+                      }}
+                      className="w-full px-2.5 py-1.5 text-[11px] font-mono bg-canvas border border-line text-ink focus:outline-none focus:border-accent"
+                    >
+                      {mtbModels.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.name} ({m.motionClips?.length ?? 0} clips)
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+
+                {!linkedMtb ? (
+                  <div className="border border-dashed border-line-strong p-5 text-center flex flex-col items-center gap-3">
+                    <p className="text-xs text-ink-muted leading-relaxed">
+                      Open the matching <span className="font-mono text-ink">.mtb</span> motion bank
+                      for <span className="font-mono text-ink">{activeModel.name}</span> to browse
+                      and loop its animations on this rig.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={onOpenFiles}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-accent hover:bg-accent-hover transition-colors cursor-pointer"
+                    >
+                      <Upload className="w-3.5 h-3.5" aria-hidden="true" />
+                      Open MTB File
+                    </button>
+                  </div>
+                ) : (
+                  <>
+                    {/* Playback Controls Card */}
+                    <div className="border border-line bg-canvas p-3 flex flex-col gap-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-mono text-ink">
+                          {activeClip
+                            ? `Clip #${String(activeClip.index).padStart(2, '0')} · ${activeClipFps} fps`
+                            : 'Bind Pose (select a clip)'}
+                        </span>
+                        <span className="text-[10.5px] font-mono text-ink-dim tabular-nums">
+                          {activeClip
+                            ? `${Math.min(Math.round(animFrame), activeClipTotalFrames)} / ${activeClipTotalFrames}f`
+                            : '0f'}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (!activeClip) {
+                              if (availableClips.length > 0) {
+                                handleSelectAndPlayClip(availableClips[0].index, true);
+                              }
+                            } else {
+                              setIsAnimPlaying((p) => !p);
+                            }
+                          }}
+                          className="flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 px-3 text-xs font-semibold text-white bg-accent hover:bg-accent-hover transition-colors cursor-pointer"
+                        >
+                          {isAnimPlaying ? (
+                            <>
+                              <Pause className="w-3.5 h-3.5" aria-hidden="true" />
+                              Pause
+                            </>
+                          ) : (
+                            <>
+                              <Play className="w-3.5 h-3.5" aria-hidden="true" />
+                              {activeClip ? 'Play' : 'Play Clip #00'}
+                            </>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setAnimLoop((l) => !l)}
+                          title={animLoop ? 'Looping enabled' : 'Play once'}
+                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 text-[11px] font-medium border transition-colors cursor-pointer ${
+                            animLoop
+                              ? 'border-accent bg-surface-hover text-ink'
+                              : 'border-line bg-panel text-ink-dim hover:text-ink'
+                          }`}
+                        >
+                          <Repeat className="w-3.5 h-3.5" aria-hidden="true" />
+                          Loop
+                        </button>
+                        <button
+                          type="button"
+                          onClick={handleStopToBindPose}
+                          title="Reset to bind pose"
+                          aria-label="Reset to bind pose"
+                          className="p-1.5 border border-line bg-panel text-ink-muted hover:text-ink hover:border-line-strong transition-colors cursor-pointer"
+                        >
+                          <Square className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+
+                      {/* Scrubber */}
+                      <div className="flex flex-col gap-1">
+                        <input
+                          type="range"
+                          min={0}
+                          max={activeClipTotalFrames}
+                          step={0.1}
+                          value={Math.min(animFrame, activeClipTotalFrames)}
+                          disabled={!activeClip}
+                          onChange={(e) => {
+                            const f = parseFloat(e.target.value);
+                            setAnimFrame(f);
+                            setSeekRequest((prev) => ({
+                              frame: f,
+                              token: (prev?.token ?? 0) + 1,
+                            }));
+                          }}
+                          className="w-full accent-[#2563eb] cursor-pointer disabled:opacity-40"
+                          aria-label="Animation frame timeline"
+                        />
+                        <div className="flex items-center justify-between text-[10px] font-mono text-ink-dim tabular-nums">
+                          <span>
+                            {(Math.min(animFrame, activeClipTotalFrames) / activeClipFps).toFixed(2)}s
+                          </span>
+                          <span>{(activeClipTotalFrames / activeClipFps).toFixed(2)}s</span>
+                        </div>
+                      </div>
+
+                      {/* Speed & Quat Order */}
+                      <div className="grid grid-cols-2 gap-2">
+                        <div className="flex flex-col gap-1">
+                          <span className="text-[10px] text-ink-dim">Speed</span>
+                          <div className="grid grid-cols-4 border border-line bg-panel">
+                            {[0.25, 0.5, 1, 2].map((spd) => (
+                              <button
+                                key={spd}
+                                type="button"
+                                onClick={() => setAnimSpeed(spd)}
+                                className={`py-1 text-[10px] font-mono transition-colors cursor-pointer ${
+                                  animSpeed === spd
+                                    ? 'bg-accent text-white'
+                                    : 'text-ink-muted hover:text-ink'
+                                }`}
+                              >
+                                {spd}×
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-col gap-1">
+                          <span className="text-[10px] text-ink-dim">Quat Order</span>
+                          <div className="grid grid-cols-3 border border-line bg-panel">
+                            {(
+                              [
+                                { id: 'auto', label: 'Auto' },
+                                { id: 'wxyz', label: 'WXYZ' },
+                                { id: 'xyzw', label: 'XYZW' },
+                              ] as { id: QuatOrder; label: string }[]
+                            ).map((opt) => (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => setQuatOrder(opt.id)}
+                                className={`py-1 text-[10px] font-mono transition-colors cursor-pointer ${
+                                  quatOrder === opt.id
+                                    ? 'bg-accent text-white'
+                                    : 'text-ink-muted hover:text-ink'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      </div>
+
+                      {activeClip?.decoded && (
+                        <p className="text-[10.5px] font-mono text-ink-muted leading-relaxed border-t border-line pt-2">
+                          {activeClip.decoded.note}
+                        </p>
+                      )}
+                    </div>
+
+                    {!activeModel.skeletonNodes && !(activeModel.motionClips?.length) && (
+                      <div className="px-2.5 py-2 border border-warn/40 bg-warn/10 text-[11px] text-ink leading-relaxed">
+                        No skeleton hierarchy was detected in this model, so clip playback cannot move joints yet.
+                      </div>
+                    )}
+
+                    {/* Available Clips List */}
+                    <div className="flex flex-col gap-1.5">
+                      <div className="flex items-center justify-between text-[11px] text-ink-muted">
+                        <span>Available Animations</span>
+                        <span className="font-mono text-ink-dim tabular-nums">
+                          {availableClips.length}
+                        </span>
+                      </div>
+                      <div className="flex flex-col gap-1.5">
+                        {availableClips.map((clip) => {
+                          const isSelected = clip.index === activeClipIndex;
+                          const dec = clip.decoded;
+                          const durFrames = dec?.totalFrames ?? clip.durationFrames;
+                          const fps = clip.fps > 0 && clip.fps <= 240 ? clip.fps : 30;
+                          const sec = (durFrames / fps).toFixed(2);
+                          const trackCount = dec?.tracks.length ?? 0;
+                          return (
+                            <button
+                              key={clip.index}
+                              type="button"
+                              onClick={() => handleSelectAndPlayClip(clip.index, true)}
+                              className={`w-full text-left p-2.5 border transition-colors cursor-pointer flex items-center justify-between gap-2 ${
+                                isSelected
+                                  ? 'border-accent bg-surface'
+                                  : 'border-line bg-canvas hover:border-line-strong'
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="text-xs font-semibold font-mono text-ink">
+                                    Clip #{String(clip.index).padStart(2, '0')}
+                                  </span>
+                                  {isSelected && isAnimPlaying && (
+                                    <span className="text-[9.5px] font-mono text-accent">
+                                      Playing
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="mt-0.5 text-[10.5px] font-mono text-ink-dim tabular-nums truncate">
+                                  {durFrames}f · {sec}s · {fps}fps ·{' '}
+                                  {trackCount > 0
+                                    ? `${trackCount} trk (${dec?.detectedQuatOrder.toUpperCase()})`
+                                    : `${clip.nodeCount} nodes`}
+                                </div>
+                              </div>
+                              {isSelected && isAnimPlaying ? (
+                                <Pause className="w-3.5 h-3.5 text-accent shrink-0" aria-hidden="true" />
+                              ) : (
+                                <Play className="w-3.5 h-3.5 text-ink-muted shrink-0" aria-hidden="true" />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </>
                 )}
               </>
             )}

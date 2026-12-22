@@ -2,9 +2,14 @@ import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { ModelArchive, ViewerSettings } from '../types/models';
+import {
+  ModelArchive,
+  MotionClipInfo,
+  QuatOrder,
+  ViewerSettings,
+} from '../types/models';
 import { TextureEntry } from '../types/txb';
-import { buildSubMeshGeometryData } from '../lib/modelParser';
+import { buildSubMeshGeometryData, sampleMotionTrackQuat } from '../lib/modelParser';
 
 interface ModelViewport3DProps {
   model: ModelArchive;
@@ -15,6 +20,14 @@ interface ModelViewport3DProps {
   hiddenSubMeshIds?: Set<string>;
   frameSignal: number;
   onSelectSubMesh: (id: string) => void;
+  activeClip?: MotionClipInfo | null;
+  isPlaying?: boolean;
+  loop?: boolean;
+  playbackSpeed?: number;
+  quatOrder?: QuatOrder;
+  seekRequest?: { frame: number; token: number } | null;
+  onFrameChange?: (frame: number) => void;
+  onPlaybackEnded?: () => void;
 }
 
 const _camTargetGoal = new THREE.Vector3();
@@ -24,6 +37,9 @@ const _size = new THREE.Vector3();
 const _center = new THREE.Vector3();
 const _raycaster = new THREE.Raycaster();
 const _pointer = new THREE.Vector2();
+const _animQuat = new THREE.Quaternion();
+const _bindEuler = new THREE.Euler();
+const _sampleXYZW: [number, number, number, number] = [0, 0, 0, 1];
 
 function detectSoftwareWebGL(): boolean {
   try {
@@ -87,12 +103,51 @@ export const ModelViewport3D: React.FC<ModelViewport3DProps> = ({
   hiddenSubMeshIds,
   frameSignal,
   onSelectSubMesh,
+  activeClip = null,
+  isPlaying = false,
+  loop = true,
+  playbackSpeed = 1,
+  quatOrder = 'auto',
+  seekRequest = null,
+  onFrameChange,
+  onPlaybackEnded,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const [contextLost, setContextLost] = useState(false);
 
   const onSelectRef = useRef(onSelectSubMesh);
   onSelectRef.current = onSelectSubMesh;
+
+  const animRef = useRef<{
+    clip: MotionClipInfo | null;
+    isPlaying: boolean;
+    loop: boolean;
+    speed: number;
+    quatOrder: QuatOrder;
+    frame: number;
+    lastTickMs: number;
+    lastEmitMs: number;
+    onFrameChange?: (frame: number) => void;
+    onPlaybackEnded?: () => void;
+  }>({
+    clip: activeClip,
+    isPlaying,
+    loop,
+    speed: playbackSpeed,
+    quatOrder,
+    frame: 0,
+    lastTickMs: performance.now(),
+    lastEmitMs: 0,
+    onFrameChange,
+    onPlaybackEnded,
+  });
+  animRef.current.clip = activeClip;
+  animRef.current.isPlaying = isPlaying;
+  animRef.current.loop = loop;
+  animRef.current.speed = playbackSpeed;
+  animRef.current.quatOrder = quatOrder;
+  animRef.current.onFrameChange = onFrameChange;
+  animRef.current.onPlaybackEnded = onPlaybackEnded;
 
   const sceneRef = useRef<{
     renderer: THREE.WebGLRenderer;
@@ -107,7 +162,17 @@ export const ModelViewport3D: React.FC<ModelViewport3DProps> = ({
     maxAniso: number;
     requestRender: () => void;
     frameCurrentModel: (instant?: boolean) => void;
+    applyAnimationPose: (frame: number | null) => void;
     disposeModelGroup: () => void;
+    nodeGroups: Map<
+      number,
+      {
+        group: THREE.Group;
+        bindPos: THREE.Vector3;
+        bindQuat: THREE.Quaternion;
+        bindScale: THREE.Vector3;
+      }
+    >;
     meshEntries: {
       subMeshId: string;
       materialSlot: number;
@@ -124,10 +189,16 @@ export const ModelViewport3D: React.FC<ModelViewport3DProps> = ({
     if (!container) return;
 
     const isSoftwareGl = detectSoftwareWebGL();
-    const renderer = new THREE.WebGLRenderer({
-      antialias: !isSoftwareGl,
-      powerPreference: 'high-performance',
-    });
+    let renderer: THREE.WebGLRenderer;
+    try {
+      renderer = new THREE.WebGLRenderer({
+        antialias: !isSoftwareGl,
+        powerPreference: 'high-performance',
+      });
+    } catch {
+      setContextLost(true);
+      return;
+    }
     renderer.outputColorSpace = THREE.SRGBColorSpace;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.08;
@@ -143,7 +214,8 @@ export const ModelViewport3D: React.FC<ModelViewport3DProps> = ({
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color('#0E1116');
-    scene.fog = new THREE.FogExp2('#0E1116', 0.032);
+    // Linear fog stays crystal clear across inspection/zoom distances while gently fading far grid edges
+    scene.fog = new THREE.Fog('#0E1116', 45, 280);
 
     // Studio PMREM reflection map for metallic/glossy surfaces
     const pmrem = new THREE.PMREMGenerator(renderer);
@@ -155,14 +227,14 @@ export const ModelViewport3D: React.FC<ModelViewport3DProps> = ({
     const initH = Math.max(1, container.clientHeight);
     renderer.setSize(initW, initH, false);
 
-    const camera = new THREE.PerspectiveCamera(42, initW / initH, 0.05, 400);
+    const camera = new THREE.PerspectiveCamera(42, initW / initH, 0.05, 500);
     camera.position.set(4.5, 3.0, 5.2);
 
     const controls = new OrbitControls(camera, renderer.domElement);
     controls.enableDamping = !isSoftwareGl;
     controls.dampingFactor = 0.08;
     controls.minDistance = 0.25;
-    controls.maxDistance = 120;
+    controls.maxDistance = 160;
     controls.maxPolarAngle = Math.PI * 0.96;
     controls.target.set(0, 1, 0);
 
@@ -254,6 +326,37 @@ export const ModelViewport3D: React.FC<ModelViewport3DProps> = ({
       frameId = window.setTimeout(poll, 5);
     }
 
+    function applyAnimationPose(frame: number | null) {
+      const nodes = stateObj.nodeGroups;
+      if (nodes.size === 0) return;
+
+      // Always restore bind pose first so un-tracked nodes never retain stale rotations
+      nodes.forEach((entry) => {
+        entry.group.position.copy(entry.bindPos);
+        entry.group.quaternion.copy(entry.bindQuat);
+        entry.group.scale.copy(entry.bindScale);
+      });
+
+      const clip = animRef.current.clip;
+      const decoded = clip?.decoded;
+      if (frame === null || !decoded || decoded.tracks.length === 0) {
+        return;
+      }
+
+      const order =
+        animRef.current.quatOrder === 'auto'
+          ? decoded.detectedQuatOrder
+          : animRef.current.quatOrder;
+
+      for (const track of decoded.tracks) {
+        const target = nodes.get(track.nodeIndex);
+        if (!target) continue;
+        sampleMotionTrackQuat(track, frame, order, _sampleXYZW);
+        _animQuat.set(_sampleXYZW[0], _sampleXYZW[1], _sampleXYZW[2], _sampleXYZW[3]);
+        target.group.quaternion.copy(target.bindQuat).multiply(_animQuat);
+      }
+    }
+
     function requestRender() {
       if (isDisposed) return;
       if (renderBusy) {
@@ -267,6 +370,35 @@ export const ModelViewport3D: React.FC<ModelViewport3DProps> = ({
         const now = performance.now();
         const dt = Math.min(0.05, Math.max(0.001, (now - lastTransitionMs) / 1000));
         lastTransitionMs = now;
+
+        // Advance active animation clip by real elapsed time
+        const anim = animRef.current;
+        const dec = anim.clip?.decoded;
+        if (anim.isPlaying && anim.clip && dec && dec.tracks.length > 0) {
+          const animDt = Math.min(0.1, Math.max(0, (now - anim.lastTickMs) / 1000));
+          anim.lastTickMs = now;
+          const fps = anim.clip.fps > 0 && anim.clip.fps <= 240 ? anim.clip.fps : 30;
+          const total = Math.max(1, dec.totalFrames);
+          let nextFrame = anim.frame + animDt * fps * anim.speed;
+          if (anim.loop) {
+            nextFrame = ((nextFrame % total) + total) % total;
+            renderDirty = true;
+          } else if (nextFrame >= total) {
+            nextFrame = total;
+            anim.isPlaying = false;
+            anim.onPlaybackEnded?.();
+          } else {
+            renderDirty = true;
+          }
+          anim.frame = nextFrame;
+          applyAnimationPose(nextFrame);
+          if (now - anim.lastEmitMs >= 75 || !anim.isPlaying) {
+            anim.lastEmitMs = now;
+            anim.onFrameChange?.(nextFrame);
+          }
+        } else {
+          anim.lastTickMs = now;
+        }
 
         if (transitionActive) {
           camera.position.x = THREE.MathUtils.damp(camera.position.x, _camPosGoal.x, 9, dt);
@@ -288,7 +420,13 @@ export const ModelViewport3D: React.FC<ModelViewport3DProps> = ({
 
         const changed = controls.update();
         if (changed && !isSoftwareGl) renderDirty = true;
-        renderer.render(scene, camera);
+        try {
+          renderer.render(scene, camera);
+        } catch {
+          renderBusy = false;
+          renderDirty = false;
+          return;
+        }
 
         const done = () => {
           renderBusy = false;
@@ -306,9 +444,21 @@ export const ModelViewport3D: React.FC<ModelViewport3DProps> = ({
       _box.getSize(_size);
       _box.getCenter(_center);
 
+      if (
+        !Number.isFinite(_size.x) ||
+        !Number.isFinite(_size.y) ||
+        !Number.isFinite(_size.z) ||
+        !Number.isFinite(_center.x) ||
+        !Number.isFinite(_center.y) ||
+        !Number.isFinite(_center.z)
+      ) {
+        return;
+      }
+
       const maxDim = Math.max(_size.x, _size.y, _size.z, 0.5);
       const fovRad = THREE.MathUtils.degToRad(camera.fov);
       const dist = (maxDim / (2 * Math.tan(fovRad / 2))) * 1.68;
+      if (!Number.isFinite(dist) || dist <= 0) return;
 
       _camTargetGoal.copy(_center);
       _camPosGoal.set(
@@ -347,6 +497,7 @@ export const ModelViewport3D: React.FC<ModelViewport3DProps> = ({
       maxAniso,
       requestRender,
       frameCurrentModel,
+      applyAnimationPose,
       disposeModelGroup: () => {
         for (const entry of stateObj.meshEntries) {
           entry.mesh.geometry.dispose();
@@ -361,10 +512,20 @@ export const ModelViewport3D: React.FC<ModelViewport3DProps> = ({
         }
         stateObj.meshEntries = [];
         stateObj.activeTextures = [];
+        stateObj.nodeGroups.clear();
         while (modelRoot.children.length > 0) {
           modelRoot.remove(modelRoot.children[0]);
         }
       },
+      nodeGroups: new Map<
+        number,
+        {
+          group: THREE.Group;
+          bindPos: THREE.Vector3;
+          bindQuat: THREE.Quaternion;
+          bindScale: THREE.Vector3;
+        }
+      >(),
       meshEntries: [] as {
         subMeshId: string;
         materialSlot: number;
@@ -464,6 +625,11 @@ export const ModelViewport3D: React.FC<ModelViewport3DProps> = ({
       shadowTex.dispose();
       envTex.dispose();
       renderer.dispose();
+      try {
+        renderer.forceContextLoss();
+      } catch {
+        // Ignore if context is already lost
+      }
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
       }
@@ -488,6 +654,47 @@ export const ModelViewport3D: React.FC<ModelViewport3DProps> = ({
     }
     st.modelRoot.add(contentGroup);
 
+    // Build real hierarchical THREE.Group skeleton when container provides node tree
+    const hasSkeleton = Array.isArray(model.skeletonNodes) && model.skeletonNodes.length > 0;
+    if (hasSkeleton && model.skeletonNodes) {
+      for (const node of model.skeletonNodes) {
+        const g = new THREE.Group();
+        g.name = `Node_${node.index}`;
+        const bindPos = new THREE.Vector3(node.pos[0], node.pos[1], node.pos[2]);
+        _bindEuler.set(node.rot[0], node.rot[1], node.rot[2], 'ZYX');
+        const bindQuat = new THREE.Quaternion().setFromEuler(_bindEuler);
+        const bindScale = new THREE.Vector3(node.scale[0], node.scale[1], node.scale[2]);
+        g.position.copy(bindPos);
+        g.quaternion.copy(bindQuat);
+        g.scale.copy(bindScale);
+        st.nodeGroups.set(node.index, { group: g, bindPos, bindQuat, bindScale });
+      }
+      for (const node of model.skeletonNodes) {
+        const entry = st.nodeGroups.get(node.index);
+        if (!entry) continue;
+        const parentEntry =
+          node.parentIndex >= 0 && node.parentIndex !== node.index
+            ? st.nodeGroups.get(node.parentIndex)
+            : undefined;
+        let createsCycle = false;
+        if (parentEntry) {
+          let p: THREE.Object3D | null = parentEntry.group;
+          while (p) {
+            if (p === entry.group) {
+              createsCycle = true;
+              break;
+            }
+            p = p.parent;
+          }
+        }
+        if (parentEntry && !createsCycle) {
+          parentEntry.group.add(entry.group);
+        } else {
+          contentGroup.add(entry.group);
+        }
+      }
+    }
+
     const overallBox = new THREE.Box3();
     for (const sub of model.subMeshes) {
       const built = sub.directGeometry
@@ -500,6 +707,15 @@ export const ModelViewport3D: React.FC<ModelViewport3DProps> = ({
         : buildSubMeshGeometryData(model.buffer, sub.probe);
 
       if (built.positions.length < 9) continue;
+      // Skip explicitly indexed sub-meshes that produced zero non-degenerate triangles
+      if (
+        !sub.directGeometry &&
+        sub.probe.indexOffset !== null &&
+        sub.probe.indexCount >= 3 &&
+        (!built.indices || built.indices.length < 3)
+      ) {
+        continue;
+      }
 
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.BufferAttribute(built.positions, 3));
@@ -539,14 +755,21 @@ export const ModelViewport3D: React.FC<ModelViewport3DProps> = ({
       const wireOverlay = new THREE.LineSegments(wireGeo, wireMat);
       wireOverlay.visible = settings.wireframeOverlay && settings.shadingMode !== 'wireframe';
 
-      if (sub.worldMatrix && sub.worldMatrix.length === 16) {
-        const m4 = new THREE.Matrix4().fromArray(sub.worldMatrix);
-        mesh.applyMatrix4(m4);
-        wireOverlay.applyMatrix4(m4);
+      const attachedNode =
+        hasSkeleton && sub.nodeIndex !== undefined ? st.nodeGroups.get(sub.nodeIndex) : undefined;
+      if (attachedNode) {
+        attachedNode.group.add(mesh);
+        attachedNode.group.add(wireOverlay);
+      } else {
+        if (sub.worldMatrix && sub.worldMatrix.length === 16) {
+          const m4 = new THREE.Matrix4().fromArray(sub.worldMatrix);
+          mesh.applyMatrix4(m4);
+          wireOverlay.applyMatrix4(m4);
+        }
+        contentGroup.add(mesh);
+        contentGroup.add(wireOverlay);
       }
 
-      contentGroup.add(mesh);
-      contentGroup.add(wireOverlay);
       st.meshEntries.push({
         subMeshId: sub.id,
         materialSlot: sub.materialSlot,
@@ -566,18 +789,27 @@ export const ModelViewport3D: React.FC<ModelViewport3DProps> = ({
       overallBox.getCenter(_center);
       overallBox.getSize(_size);
       const maxDim = Math.max(_size.x, _size.y, _size.z, 0.001);
-      // Normalize extreme real-world Xbox coordinate scales gently for camera comfort
-      let normScale = 1;
-      if (maxDim > 25) normScale = 6 / maxDim;
-      else if (maxDim < 0.25) normScale = 2.5 / maxDim;
-      st.modelRoot.scale.setScalar(normScale);
-      st.modelRoot.position.set(
-        -_center.x * normScale,
-        -overallBox.min.y * normScale,
-        -_center.z * normScale
-      );
+      if (
+        Number.isFinite(maxDim) &&
+        Number.isFinite(_center.x) &&
+        Number.isFinite(_center.z) &&
+        Number.isFinite(overallBox.min.y)
+      ) {
+        // Normalize models comfortably to fit the studio grid, shadow frustum, and axes
+        let normScale = 1;
+        if (maxDim > 7 || maxDim < 1.2) normScale = 5.5 / maxDim;
+        st.modelRoot.scale.setScalar(normScale);
+        st.modelRoot.position.set(
+          -_center.x * normScale,
+          -overallBox.min.y * normScale,
+          -_center.z * normScale
+        );
+      }
     }
 
+    if (animRef.current.clip) {
+      st.applyAnimationPose(animRef.current.frame);
+    }
     st.frameCurrentModel(true);
     st.requestRender();
   }, [model.id, model.subMeshes, settings.modelAxis]);
@@ -670,6 +902,31 @@ export const ModelViewport3D: React.FC<ModelViewport3DProps> = ({
     activeSubMeshId,
     hiddenSubMeshIds,
   ]);
+
+  // Apply pose / start or pause animation playback cleanly
+  useEffect(() => {
+    const st = sceneRef.current;
+    if (!st) return;
+    animRef.current.lastTickMs = performance.now();
+    if (!activeClip) {
+      animRef.current.frame = 0;
+      st.applyAnimationPose(null);
+    } else {
+      st.applyAnimationPose(animRef.current.frame);
+    }
+    st.requestRender();
+  }, [model.id, activeClip, isPlaying, loop, playbackSpeed, quatOrder]);
+
+  // Explicit timeline scrub / reset to frame
+  useEffect(() => {
+    if (!seekRequest) return;
+    const st = sceneRef.current;
+    if (!st) return;
+    animRef.current.frame = seekRequest.frame;
+    animRef.current.lastTickMs = performance.now();
+    st.applyAnimationPose(activeClip ? seekRequest.frame : null);
+    st.requestRender();
+  }, [seekRequest, activeClip]);
 
   // Trigger camera frame when user clicks Reset / Frame
   useEffect(() => {

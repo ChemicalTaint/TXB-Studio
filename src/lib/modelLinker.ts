@@ -82,20 +82,31 @@ export function autoAssignMaterialSlots(
   model: ModelArchive,
   link: PairedLinkInfo | undefined,
   textures: TextureEntry[],
-  existing: Record<number, string | null> = {}
+  existing: Record<number, string | null> = {},
+  singleArchiveFallback = false
 ): Record<number, string | null> {
   const next: Record<number, string | null> = { ...existing };
   const matchedSet = new Set(link?.matchedArchiveIds ?? []);
   const linkedTextures = textures.filter((t) => matchedSet.has(t.archiveId));
-  if (linkedTextures.length === 0) return next;
 
   const uniqueSlots = new Set<number>(model.subMeshes.map((s) => s.materialSlot));
   const sortedSlots = Array.from(uniqueSlots).sort((a, b) => a - b);
 
-  // Smilebit GMDB archives commonly share one main material atlas across all nodes;
+  if (linkedTextures.length === 0) {
+    if (!singleArchiveFallback || textures.length === 0) return next;
+    const firstTex = textures[0];
+    for (const slot of sortedSlots) {
+      if (slot in next) continue;
+      next[slot] = firstTex.id;
+    }
+    return next;
+  }
+
+  // Smilebit GMDB/MDLB archives commonly share one main material atlas across all nodes;
   // avoid cycling limbs onto tiny 32x32 mask/specular entries.
-  const isGmdb = model.diagnostics.magicAscii === 'GMDB';
-  const primaryTex = isGmdb
+  const isSmilebitMesh =
+    model.diagnostics.magicAscii === 'GMDB' || model.diagnostics.magicAscii === 'MDLB';
+  const primaryTex = isSmilebitMesh
     ? [...linkedTextures].sort(
         (a, b) => b.params.width * b.params.height - a.params.width * a.params.height
       )[0]
@@ -103,7 +114,7 @@ export function autoAssignMaterialSlots(
 
   for (const slot of sortedSlots) {
     if (slot in next) continue;
-    next[slot] = isGmdb
+    next[slot] = isSmilebitMesh
       ? primaryTex?.id ?? null
       : linkedTextures[slot % linkedTextures.length]?.id ?? null;
   }

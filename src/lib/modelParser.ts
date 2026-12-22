@@ -6,8 +6,12 @@ import {
   ModelArchive,
   ModelDiagnostics,
   ModelFileKind,
+  MotionClipData,
   MotionClipInfo,
+  MotionTrack,
   ParsedSubMesh,
+  QuatOrder,
+  SkeletonNodeInfo,
   SubMeshBounds,
 } from '../types/models';
 import { formatBytes, formatHexOffset } from './parsers';
@@ -21,7 +25,7 @@ export function getFileExtension(filename: string): string {
 
 export function isModelFilename(filename: string): boolean {
   const ext = getFileExtension(filename);
-  return ext === 'mdb' || ext === 'mtb' || ext === 'obj';
+  return ext === 'mdb' || ext === 'mtb' || ext === 'mdp' || ext === 'obj';
 }
 
 export function getRawStem(filename: string): string {
@@ -270,9 +274,15 @@ export function buildSubMeshGeometryData(
     for (let i = 0; i < readCount; i++) {
       const ptr = iStart + i * idxStride;
       const idx = idxStride === 4 ? view.getUint32(ptr, le) : view.getUint16(ptr, le);
-      if (idx >= vertexCount) {
+      // Preserve strip-restart sentinel (0xFFFF / 0xFFFFFFFF) instead of snapping to vertex 0
+      if (
+        probe.topology === 'tristrip' &&
+        ((idxStride === 2 && idx === 0xffff) || (idxStride === 4 && idx === 0xffffffff))
+      ) {
+        rawIdx.push(-1);
+      } else if (idx >= vertexCount) {
         oobIndices++;
-        rawIdx.push(0);
+        rawIdx.push(probe.topology === 'tristrip' ? -1 : 0);
       } else {
         rawIdx.push(idx);
       }
@@ -280,13 +290,20 @@ export function buildSubMeshGeometryData(
 
     const triList: number[] = [];
     if (probe.topology === 'tristrip') {
+      let stripPos = 0;
       for (let i = 0; i + 2 < rawIdx.length; i++) {
         const a = rawIdx[i];
         const b = rawIdx[i + 1];
         const c = rawIdx[i + 2];
-        if (a === b || b === c || a === c) continue;
-        if ((i & 1) === 0) triList.push(a, b, c);
-        else triList.push(b, a, c);
+        if (a < 0 || b < 0 || c < 0) {
+          stripPos = 0;
+          continue;
+        }
+        if (a !== b && b !== c && a !== c) {
+          if ((stripPos & 1) === 0) triList.push(a, b, c);
+          else triList.push(b, a, c);
+        }
+        stripPos++;
       }
     } else {
       for (let i = 0; i + 2 < rawIdx.length; i += 3) {
@@ -595,9 +612,10 @@ function isPlausibleFloatPos(x: number, y: number, z: number): boolean {
   const ay = Math.abs(y);
   const az = Math.abs(z);
   if (ax > 20000 || ay > 20000 || az > 20000) return false;
-  if (ax > 0 && ax < 1e-6) return false;
-  if (ay > 0 && ay < 1e-6) return false;
-  if (az > 0 && az < 1e-6) return false;
+  // Only reject true denormal/garbage values — allow near-zero coordinates (e.g. X=0 symmetry seams)
+  if (ax > 0 && ax < 1e-20) return false;
+  if (ay > 0 && ay < 1e-20) return false;
+  if (az > 0 && az < 1e-20) return false;
   return true;
 }
 
@@ -904,6 +922,354 @@ function scanSmilebitBinaryModel(
   };
 }
 
+function measureUnitQuatRatio(
+  view: DataView,
+  byteLen: number,
+  startOff: number,
+  count: number
+): { ratio: number; meanAbs0: number; meanAbs3: number; validCount: number } {
+  let valid = 0;
+  let checked = 0;
+  let sumAbs0 = 0;
+  let sumAbs3 = 0;
+  const maxCheck = Math.min(count, Math.floor((byteLen - startOff) / 16));
+  for (let i = 0; i < maxCheck; i++) {
+    const p = startOff + i * 16;
+    if (p + 16 > byteLen) break;
+    const a = view.getFloat32(p, true);
+    const b = view.getFloat32(p + 4, true);
+    const c = view.getFloat32(p + 8, true);
+    const d = view.getFloat32(p + 12, true);
+    checked++;
+    if (
+      !Number.isFinite(a) ||
+      !Number.isFinite(b) ||
+      !Number.isFinite(c) ||
+      !Number.isFinite(d)
+    ) {
+      continue;
+    }
+    const len2 = a * a + b * b + c * c + d * d;
+    if (len2 >= 0.84 && len2 <= 1.18) {
+      valid++;
+      sumAbs0 += Math.abs(a);
+      sumAbs3 += Math.abs(d);
+    }
+  }
+  return {
+    ratio: checked > 0 ? valid / checked : 0,
+    meanAbs0: valid > 0 ? sumAbs0 / valid : 0,
+    meanAbs3: valid > 0 ? sumAbs3 / valid : 0,
+    validCount: valid,
+  };
+}
+
+function decodeMtnbClipData(
+  view: DataView,
+  byteLen: number,
+  clip: MotionClipInfo,
+  offsetBase: 0 | 16
+): MotionClipData {
+  const dataOff = clip.dataOffset + offsetBase;
+  const tableOff = clip.tableOffset + offsetBase;
+  const spanBytes = tableOff > dataOff && tableOff <= byteLen ? tableOff - dataOff : 0;
+  const maxEntriesFromSpan = Math.floor(spanBytes / 16);
+  const declaredCount = clip.durationFrames > 0 ? clip.durationFrames : maxEntriesFromSpan;
+  const entryCount =
+    maxEntriesFromSpan > 0
+      ? Math.min(declaredCount, maxEntriesFromSpan)
+      : Math.min(declaredCount, Math.floor(Math.max(0, byteLen - dataOff) / 16));
+
+  if (dataOff >= byteLen || entryCount < 1) {
+    return {
+      resolvedDataOffset: dataOff,
+      resolvedTableOffset: tableOff,
+      offsetBase,
+      detectedQuatOrder: 'wxyz',
+      quatValidRatio: 0,
+      layoutKind: 'raw_unverified',
+      totalFrames: Math.max(1, clip.durationFrames || 1),
+      tracks: [],
+      note: 'Clip data offset is out of range or empty.',
+    };
+  }
+
+  const stats = measureUnitQuatRatio(view, byteLen, dataOff, entryCount);
+  const detectedQuatOrder: 'wxyz' | 'xyzw' =
+    stats.meanAbs0 > stats.meanAbs3 + 0.12 ? 'wxyz' : 'xyzw';
+
+  // Read uint16 timestamp/index table if inside file bounds
+  const u16Count = Math.min(
+    entryCount,
+    tableOff < byteLen ? Math.floor((byteLen - tableOff) / 2) : 0
+  );
+  const rawTimes = new Uint16Array(u16Count);
+  let maxTime = 0;
+  let resets = 0;
+  let hugeJumps = 0;
+  for (let i = 0; i < u16Count; i++) {
+    const t = view.getUint16(tableOff + i * 2, true);
+    rawTimes[i] = t;
+    if (t > maxTime) maxTime = t;
+    if (i > 0) {
+      if (t <= rawTimes[i - 1]) resets++;
+      else if (t - rawTimes[i - 1] > 1000) hugeJumps++;
+    }
+  }
+
+  // Case 1: High unit-quaternion ratio and clean uint16 timestamp runs split per node
+  const hasUsableRuns =
+    stats.ratio >= 0.45 &&
+    u16Count === entryCount &&
+    maxTime > 0 &&
+    maxTime <= 2000 &&
+    hugeJumps === 0 &&
+    resets >= 0;
+
+  if (hasUsableRuns) {
+    const runs: { start: number; end: number }[] = [];
+    let runStart = 0;
+    for (let i = 1; i < u16Count; i++) {
+      if (rawTimes[i] <= rawTimes[i - 1]) {
+        runs.push({ start: runStart, end: i });
+        runStart = i;
+      }
+    }
+    runs.push({ start: runStart, end: u16Count });
+
+    const tracks: MotionTrack[] = [];
+    let clipMaxFrame = 1;
+    const nodeLimit = Math.max(1, clip.nodeCount || runs.length);
+
+    runs.forEach((run, rIdx) => {
+      const len = run.end - run.start;
+      if (len < 1) return;
+      const times = new Float32Array(len);
+      const rawQuats = new Float32Array(len * 4);
+      let validInTrack = 0;
+
+      for (let k = 0; k < len; k++) {
+        const srcIdx = run.start + k;
+        const t = rawTimes[srcIdx];
+        times[k] = t;
+        if (t > clipMaxFrame) clipMaxFrame = t;
+        const p = dataOff + srcIdx * 16;
+        const a = view.getFloat32(p, true);
+        const b = view.getFloat32(p + 4, true);
+        const c = view.getFloat32(p + 8, true);
+        const d = view.getFloat32(p + 12, true);
+        if (Number.isFinite(a) && Number.isFinite(b) && Number.isFinite(c) && Number.isFinite(d)) {
+          const len2 = a * a + b * b + c * c + d * d;
+          if (len2 >= 0.8 && len2 <= 1.25) {
+            const inv = 1 / Math.sqrt(len2);
+            rawQuats[k * 4] = a * inv;
+            rawQuats[k * 4 + 1] = b * inv;
+            rawQuats[k * 4 + 2] = c * inv;
+            rawQuats[k * 4 + 3] = d * inv;
+            validInTrack++;
+            continue;
+          }
+        }
+        // Fallback identity in detected order
+        if (detectedQuatOrder === 'wxyz') {
+          rawQuats[k * 4] = 1;
+          rawQuats[k * 4 + 1] = 0;
+          rawQuats[k * 4 + 2] = 0;
+          rawQuats[k * 4 + 3] = 0;
+        } else {
+          rawQuats[k * 4] = 0;
+          rawQuats[k * 4 + 1] = 0;
+          rawQuats[k * 4 + 2] = 0;
+          rawQuats[k * 4 + 3] = 1;
+        }
+      }
+
+      if (validInTrack > 0) {
+        tracks.push({
+          nodeIndex: rIdx % nodeLimit,
+          times,
+          rawQuats,
+        });
+      }
+    });
+
+    if (tracks.length > 0) {
+      return {
+        resolvedDataOffset: dataOff,
+        resolvedTableOffset: tableOff,
+        offsetBase,
+        detectedQuatOrder,
+        quatValidRatio: stats.ratio,
+        layoutKind: 'quat_runs',
+        totalFrames: Math.max(1, clipMaxFrame),
+        tracks,
+        note: `Decoded ${tracks.length} track${tracks.length === 1 ? '' : 's'} (${entryCount} keys, ${Math.round(stats.ratio * 100)}% unit quats, ${detectedQuatOrder.toUpperCase()}).`,
+      };
+    }
+  }
+
+  // Case 2: Valid unit quaternions but table didn't split cleanly into timestamp runs
+  if (stats.ratio >= 0.45 && entryCount >= Math.max(1, clip.nodeCount)) {
+    const nodeCnt = Math.max(1, clip.nodeCount);
+    const framesPerNode = Math.max(1, Math.floor(entryCount / nodeCnt));
+    const tracks: MotionTrack[] = [];
+    for (let n = 0; n < nodeCnt; n++) {
+      const times = new Float32Array(framesPerNode);
+      const rawQuats = new Float32Array(framesPerNode * 4);
+      let validInTrack = 0;
+      for (let f = 0; f < framesPerNode; f++) {
+        times[f] = f;
+        const p = dataOff + (n * framesPerNode + f) * 16;
+        const a = view.getFloat32(p, true);
+        const b = view.getFloat32(p + 4, true);
+        const c = view.getFloat32(p + 8, true);
+        const d = view.getFloat32(p + 12, true);
+        const len2 = a * a + b * b + c * c + d * d;
+        if (Number.isFinite(len2) && len2 >= 0.8 && len2 <= 1.25) {
+          const inv = 1 / Math.sqrt(len2);
+          rawQuats[f * 4] = a * inv;
+          rawQuats[f * 4 + 1] = b * inv;
+          rawQuats[f * 4 + 2] = c * inv;
+          rawQuats[f * 4 + 3] = d * inv;
+          validInTrack++;
+        } else if (detectedQuatOrder === 'wxyz') {
+          rawQuats[f * 4] = 1;
+        } else {
+          rawQuats[f * 4 + 3] = 1;
+        }
+      }
+      if (validInTrack > 0) {
+        tracks.push({ nodeIndex: n, times, rawQuats });
+      }
+    }
+    return {
+      resolvedDataOffset: dataOff,
+      resolvedTableOffset: tableOff,
+      offsetBase,
+      detectedQuatOrder,
+      quatValidRatio: stats.ratio,
+      layoutKind: 'quat_flat',
+      totalFrames: Math.max(1, framesPerNode - 1),
+      tracks,
+      note: `Flat quaternion stream (${Math.round(stats.ratio * 100)}% unit quats, ${framesPerNode} keys/node, ${detectedQuatOrder.toUpperCase()}). Copy MTB Hex to refine track mapping.`,
+    };
+  }
+
+  return {
+    resolvedDataOffset: dataOff,
+    resolvedTableOffset: tableOff,
+    offsetBase,
+    detectedQuatOrder,
+    quatValidRatio: stats.ratio,
+    layoutKind: 'raw_unverified',
+    totalFrames: Math.max(1, clip.durationFrames || 1),
+    tracks: [],
+    note: `Track layout not automatically matched (${Math.round(stats.ratio * 100)}% unit quats at ${formatHexOffset(dataOff)}). Click Copy MTB Hex to inspect exact track headers.`,
+  };
+}
+
+/**
+ * Sample a normalized quaternion (x, y, z, w) from a MotionTrack at a given frame time.
+ * Writes directly into `outXYZW` to avoid per-frame allocations.
+ */
+export function sampleMotionTrackQuat(
+  track: MotionTrack,
+  frame: number,
+  order: 'wxyz' | 'xyzw',
+  outXYZW: [number, number, number, number]
+): void {
+  const times = track.times;
+  const q = track.rawQuats;
+  const n = times.length;
+  if (n === 0) {
+    outXYZW[0] = 0;
+    outXYZW[1] = 0;
+    outXYZW[2] = 0;
+    outXYZW[3] = 1;
+    return;
+  }
+
+  let i0 = 0;
+  let i1 = 0;
+  let alpha = 0;
+  if (frame <= times[0] || n === 1) {
+    i0 = 0;
+    i1 = 0;
+  } else if (frame >= times[n - 1]) {
+    i0 = n - 1;
+    i1 = n - 1;
+  } else {
+    let lo = 0;
+    let hi = n - 1;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1;
+      if (times[mid] <= frame) lo = mid;
+      else hi = mid;
+    }
+    i0 = lo;
+    i1 = hi;
+    const span = times[i1] - times[i0];
+    alpha = span > 1e-5 ? (frame - times[i0]) / span : 0;
+  }
+
+  const read = (idx: number, dst: [number, number, number, number]) => {
+    const o = idx * 4;
+    if (order === 'wxyz') {
+      dst[0] = q[o + 1];
+      dst[1] = q[o + 2];
+      dst[2] = q[o + 3];
+      dst[3] = q[o];
+    } else {
+      dst[0] = q[o];
+      dst[1] = q[o + 1];
+      dst[2] = q[o + 2];
+      dst[3] = q[o + 3];
+    }
+  };
+
+  if (i0 === i1 || alpha <= 0) {
+    read(i0, outXYZW);
+    return;
+  }
+
+  const a: [number, number, number, number] = [0, 0, 0, 1];
+  const b: [number, number, number, number] = [0, 0, 0, 1];
+  read(i0, a);
+  read(i1, b);
+
+  // Shortest-arc dot product flip + nlerp (fast, smooth for small frame deltas)
+  let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+  const sign = dot < 0 ? -1 : 1;
+  if (dot < 0) dot = -dot;
+
+  let x: number;
+  let y: number;
+  let z: number;
+  let w: number;
+  if (dot > 0.9995) {
+    x = a[0] + (b[0] * sign - a[0]) * alpha;
+    y = a[1] + (b[1] * sign - a[1]) * alpha;
+    z = a[2] + (b[2] * sign - a[2]) * alpha;
+    w = a[3] + (b[3] * sign - a[3]) * alpha;
+  } else {
+    const theta0 = Math.acos(Math.min(1, dot));
+    const sinTheta0 = Math.sin(theta0);
+    const theta = theta0 * alpha;
+    const s0 = Math.sin(theta0 - theta) / sinTheta0;
+    const s1 = (Math.sin(theta) / sinTheta0) * sign;
+    x = a[0] * s0 + b[0] * s1;
+    y = a[1] * s0 + b[1] * s1;
+    z = a[2] * s0 + b[2] * s1;
+    w = a[3] * s0 + b[3] * s1;
+  }
+
+  const inv = 1 / (Math.hypot(x, y, z, w) || 1);
+  outXYZW[0] = x * inv;
+  outXYZW[1] = y * inv;
+  outXYZW[2] = z * inv;
+  outXYZW[3] = w * inv;
+}
+
 /**
  * Parse Smilebit Xbox MTNB ("Motion Bank") files verified on gn.mtb:
  *   0x00: "MTNB", u32 clipCount, u32 0, u32 0
@@ -932,8 +1298,30 @@ function parseSmilebitMtnb(name: string, buffer: ArrayBuffer): ModelArchive | nu
       fps: view.getUint32(off + 16, true),
       flags: view.getUint32(off + 20, true),
       durationFrames: view.getUint32(off + 24, true),
-      // +0x1C contains sub-flags / clip ID
+      extra: view.getUint32(off + 28, true),
     });
+  }
+
+  // Auto-detect whether clip offsets are relative to 0x00 or 0x10 (past MTNB header)
+  const testClips = clips.slice(0, Math.min(3, clips.length));
+  let score0 = 0;
+  let score16 = 0;
+  for (const tc of testClips) {
+    const r0 = measureUnitQuatRatio(view, buffer.byteLength, tc.dataOffset, Math.min(32, tc.durationFrames || 32));
+    const r16 = measureUnitQuatRatio(view, buffer.byteLength, tc.dataOffset + 0x10, Math.min(32, tc.durationFrames || 32));
+    score0 += r0.ratio;
+    score16 += r16.ratio;
+  }
+  const offsetBase: 0 | 16 =
+    score16 > score0 + 0.08 ||
+    (clips.length > 0 && clips[0].dataOffset === clipCount * 0x20 && score16 >= score0)
+      ? 16
+      : 0;
+
+  let decodedClipCount = 0;
+  for (const clip of clips) {
+    clip.decoded = decodeMtnbClipData(view, buffer.byteLength, clip, offsetBase);
+    if (clip.decoded.tracks.length > 0) decodedClipCount++;
   }
 
   const maxNodes = clips.reduce((m, c) => Math.max(m, c.nodeCount), 0);
@@ -961,8 +1349,10 @@ function parseSmilebitMtnb(name: string, buffer: ArrayBuffer): ModelArchive | nu
       asciiHints: ['MTNB'],
       candidates: [],
       notes: [
-        `Smilebit MTNB animation bank (${clips.length} motion clip${clips.length === 1 ? '' : 's'}, up to ${maxNodes} skeleton nodes).`,
-        'Contains unit quaternion rotation keyframes and frame timestamps — switch to the companion .MDB model to inspect 3D geometry.',
+        `Smilebit MTNB animation bank (${clips.length} motion clip${clips.length === 1 ? '' : 's'}, up to ${maxNodes} skeleton nodes, offset base +${formatHexOffset(offsetBase)}).`,
+        decodedClipCount > 0
+          ? `Decoded keyframe tracks for ${decodedClipCount}/${clips.length} clip${clips.length === 1 ? '' : 's'}. Open the companion .MDB and switch to the Anim tab to play them on a loop.`
+          : 'Open the companion .MDB model and use Copy MTB Hex inside the Anim tab to refine track layout.',
       ],
     },
   };
@@ -1133,15 +1523,25 @@ function findGmdbIndexBuffer(
     if (off > startAligned + 0x80 && (off & 3) !== 0) continue;
     const maxRead = Math.min(16384, Math.floor((byteLen - off) / 2));
     let run = 0;
+    let lastValidRun = 0;
     let zeroStreak = 0;
+    let restartCount = 0;
     const seen = new Set<number>();
 
     for (let i = 0; i < maxRead; i++) {
       const v = view.getUint16(off + i * 2, true);
+      if (v === 0xffff) {
+        // Preserve Xbox D3D8 strip-restart sentinel instead of truncating the index buffer
+        if (run === 0) break;
+        restartCount++;
+        zeroStreak = 0;
+        run++;
+        continue;
+      }
       if (v >= vertexCount) break;
       if (v === 0) {
         zeroStreak++;
-        if (zeroStreak >= 3 && run >= 6) {
+        if (zeroStreak >= 4 && run >= 6) {
           run -= zeroStreak - 1;
           break;
         }
@@ -1149,23 +1549,39 @@ function findGmdbIndexBuffer(
         zeroStreak = 0;
       }
       run++;
+      lastValidRun = run;
       seen.add(v);
     }
+    run = lastValidRun;
 
     if (run < 6) continue;
-    // Check degenerate triangle ratio to distinguish list vs strip
+    // Detect triangle strip vs list:
+    //  - explicit 0xFFFF strip-restart sentinel
+    //  - non-multiple of 3 index count
+    //  - adjacent duplicate stitch indices (e.g. ..., 15, 15, 16, 16, ...)
+    //  - degenerate triangle ratio >= 20%
     let listDeg = 0;
     let listTri = 0;
+    let adjDup = 0;
     const sampleLen = Math.min(run, 180);
     for (let i = 0; i + 2 < sampleLen; i += 3) {
       const a = view.getUint16(off + i * 2, true);
       const b = view.getUint16(off + (i + 1) * 2, true);
       const c = view.getUint16(off + (i + 2) * 2, true);
       listTri++;
-      if (a === b || b === c || a === c) listDeg++;
+      if (a === 0xffff || b === 0xffff || c === 0xffff || a === b || b === c || a === c) listDeg++;
+    }
+    for (let i = 1; i < sampleLen; i++) {
+      const cur = view.getUint16(off + i * 2, true);
+      const prv = view.getUint16(off + (i - 1) * 2, true);
+      if (cur !== 0xffff && cur === prv) {
+        adjDup++;
+      }
     }
     const topology: 'triangles' | 'tristrip' =
-      listTri > 0 && listDeg > listTri * 0.25 ? 'tristrip' : 'triangles';
+      restartCount > 0 || run % 3 !== 0 || adjDup >= 1 || (listTri > 0 && listDeg > listTri * 0.2)
+        ? 'tristrip'
+        : 'triangles';
     const trimmedCount = topology === 'triangles' ? Math.floor(run / 3) * 3 : run;
     if (trimmedCount < 3) continue;
 
@@ -1284,12 +1700,83 @@ function isValidTrsFloat(v: number, limit: number): boolean {
   return Number.isFinite(v) && Math.abs(v) <= limit;
 }
 
+interface D3dFvfLayout {
+  valid: boolean;
+  normOff: number | null;
+  diffuseOff: number | null;
+  uvOff: number | null;
+  expectedStride: number;
+}
+
 /**
- * Scan GMDB data section for exact 0x20-byte D3D8 FVF draw headers verified on gn.mdb:
+ * Decode standard Direct3D 8 (original Xbox) FVF bitmask into exact byte offsets.
+ * Supports rigid XYZ (0x0002) and skinned/blended XYZB1..XYZB5 (0x0006..0x000E),
+ * optional LASTBETA_UBYTE4 (0x1000), NORMAL (0x0010), PSIZE (0x0020),
+ * DIFFUSE (0x0040), SPECULAR (0x0080), and TEX1..TEX4 (0x0100..0x0400).
+ *   0x0112 (32B): XYZ(0) + NORMAL(12) + TEX1(24)               [gn.mdb / ev_kelly_lev3.mdb]
+ *   0x0152 (36B): XYZ(0) + NORMAL(12) + DIFFUSE(24) + TEX1(28) [ac2.mdb]
+ *   0x0116..0x011E (36..52B): XYZB1..5 + NORMAL + TEX1         [skinned character limbs]
+ */
+function decodeD3dFvfLayout(fvf: number): D3dFvfLayout {
+  const posMask = fvf & 0x000e;
+  // Allow XYZ (0x0002) and XYZB1..XYZB5 (0x0006..0x000E); reject XYZRHW (0x0004) or unknown bits
+  let blendFloats = 0;
+  if (posMask === 0x0002) {
+    blendFloats = 0;
+  } else if (posMask === 0x0006) {
+    blendFloats = 1;
+  } else if (posMask === 0x0008) {
+    blendFloats = 2;
+  } else if (posMask === 0x000a) {
+    blendFloats = 3;
+  } else if (posMask === 0x000c) {
+    blendFloats = 4;
+  } else if (posMask === 0x000e) {
+    blendFloats = 5;
+  } else {
+    return { valid: false, normOff: null, diffuseOff: null, uvOff: null, expectedStride: 0 };
+  }
+  if ((fvf & ~0x1ffe) !== 0) {
+    return { valid: false, normOff: null, diffuseOff: null, uvOff: null, expectedStride: 0 };
+  }
+  let cursor = 12 + blendFloats * 4;
+  let normOff: number | null = null;
+  let diffuseOff: number | null = null;
+  let uvOff: number | null = null;
+
+  if (fvf & 0x0010) {
+    normOff = cursor;
+    cursor += 12;
+  }
+  if (fvf & 0x0020) {
+    // D3DFVF_PSIZE
+    cursor += 4;
+  }
+  if (fvf & 0x0040) {
+    diffuseOff = cursor;
+    cursor += 4;
+  }
+  if (fvf & 0x0080) {
+    // D3DFVF_SPECULAR
+    cursor += 4;
+  }
+  const texCount = (fvf >> 8) & 0x0f;
+  if (texCount > 4) {
+    return { valid: false, normOff: null, diffuseOff: null, uvOff: null, expectedStride: 0 };
+  }
+  if (texCount >= 1) {
+    uvOff = cursor;
+    cursor += texCount * 8;
+  }
+  return { valid: true, normOff, diffuseOff, uvOff, expectedStride: cursor };
+}
+
+/**
+ * Scan GMDB/MDLB data section for exact 0x20-byte D3D8 FVF draw headers:
  *   +0x00: u32 selfPtr (often == headerOffset)
  *   +0x04: u32 vertexCount
- *   +0x08: u32 fvf (0x0112 = XYZ | NORMAL | TEX1)
- *   +0x0C: u32 vertexStride (0x20 = 32B)
+ *   +0x08: u32 fvf (0x0112, 0x0152, XYZB1..5 skinned variants, etc.)
+ *   +0x0C: u32 vertexStride (must match decoded FVF layout exactly)
  *   +0x10: u32 ptr2
  *   +0x14: u32 count2
  *   +0x18: u32 texIdx / flags
@@ -1306,34 +1793,36 @@ function findGmdbDrawHeaders(
   for (let off = Math.ceil(startOff / 4) * 4; off <= limit; off += 4) {
     const fvf = view.getUint32(off + 0x08, true);
     const stride = view.getUint32(off + 0x0c, true);
-    // Strict D3D8 FVF signature match (0x112 primary; allow common XYZ|NORMAL|TEX* variants)
-    const isKnownFvf =
-      fvf === 0x0112 ||
-      fvf === 0x0152 ||
-      fvf === 0x0212 ||
-      fvf === 0x0252 ||
-      fvf === 0x0012;
-    if (!isKnownFvf) continue;
-    if (stride < 24 || stride > 64 || (stride & 3) !== 0) continue;
+    const layout = decodeD3dFvfLayout(fvf);
+    if (!layout.valid || layout.expectedStride !== stride) continue;
+    if (layout.normOff === null && layout.diffuseOff === null && layout.uvOff === null) continue;
+    if (stride < 20 || stride > 80 || (stride & 3) !== 0) continue;
 
     const vCount = view.getUint32(off + 0x04, true);
     if (vCount < 3 || vCount > 32768) continue;
 
     const selfPtr = view.getUint32(off, true);
-    if (selfPtr < 0x20 || selfPtr >= endOff || (selfPtr & 3) !== 0) continue;
+    if (selfPtr < 0x10 || selfPtr >= endOff || (selfPtr & 3) !== 0) continue;
 
     const vOff = off + 0x20;
     if (vOff + vCount * stride > endOff) continue;
 
-    // Validate first vertex position & unit normal at +12
-    const x = view.getFloat32(vOff, true);
-    const y = view.getFloat32(vOff + 4, true);
-    const z = view.getFloat32(vOff + 8, true);
-    if (!isPlausibleFloatPos(x, y, z)) continue;
-    if (!isUnitNormalAt(view, endOff, vOff + 12)) continue;
-
-    // For multi-vertex buffers also validate a second vertex normal
-    if (vCount >= 3 && !isUnitNormalAt(view, endOff, vOff + stride + 12)) continue;
+    // Validate sample vertex positions & unit normals across first few vertices
+    // (avoids dropping valid meshes whose vertex 0 happens to be a degenerate seam vertex)
+    const sampleN = Math.min(vCount, 6);
+    let posOk = 0;
+    let normOk = 0;
+    for (let s = 0; s < sampleN; s++) {
+      const sv = vOff + s * stride;
+      const x = view.getFloat32(sv, true);
+      const y = view.getFloat32(sv + 4, true);
+      const z = view.getFloat32(sv + 8, true);
+      if (isPlausibleFloatPos(x, y, z)) posOk++;
+      if (layout.normOff !== null && isUnitNormalAt(view, endOff, sv + layout.normOff)) normOk++;
+    }
+    const minNeeded = Math.min(2, sampleN);
+    if (posOk < minNeeded) continue;
+    if (layout.normOff !== null && normOk < minNeeded) continue;
 
     results.push({
       headerOffset: off,
@@ -1418,11 +1907,20 @@ function detectGmdbNodeTable(
         (matPtr === 0 || (matPtr >= 0x20 && matPtr < maxRegion && (matPtr & 3) === 0));
       if (ptrOk) validPtr++;
 
-      // Strongest possible proof of exact stride: node.meshPtr + 0x20 points to a D3DFVF 0x0112 header
-      if (meshPtr >= 0x20 && meshPtr + 0x30 <= maxRegion && (meshPtr & 3) === 0) {
-        const maybeFvf = view.getUint32(meshPtr + 0x20 + 0x08, true);
-        const maybeStride = view.getUint32(meshPtr + 0x20 + 0x0c, true);
-        if (maybeFvf === 0x0112 && maybeStride === 0x20) meshHeaderHits++;
+      // Strongest possible proof of exact stride: node.meshPtr + 0x20 (GMDB) or + 0x10 (MDLB) points to a valid D3DFVF header
+      if (meshPtr >= 0x20 && (meshPtr & 3) === 0) {
+        const preOffsets = [0x20, 0x10];
+        for (const pre of preOffsets) {
+          if (meshPtr + pre + 0x10 <= maxRegion) {
+            const maybeFvf = view.getUint32(meshPtr + pre + 0x08, true);
+            const maybeStride = view.getUint32(meshPtr + pre + 0x0c, true);
+            const fvfLayout = decodeD3dFvfLayout(maybeFvf);
+            if (fvfLayout.valid && fvfLayout.expectedStride === maybeStride) {
+              meshHeaderHits++;
+              break;
+            }
+          }
+        }
       }
 
       if (isValidScaleTriple(sx, sy, sz)) {
@@ -1504,28 +2002,29 @@ function detectGmdbNodeTable(
 }
 
 /**
- * Parse Smilebit Xbox GMDB model archives verified on gn.mdb:
- *   0x00: "GMDB", u32 rootOffset (0x20), u32 groupCount, u32 nodeCount, u32 tailOffset
- *   Nodes:TRS transforms + pointers to material (D3DMATERIAL8) and mesh draw blocks
- *   Draw headers (0x20B): selfPtr, vCount, fvf (0x0112), stride (0x20), ptr2, cnt2, ...
- *   Vertex buffers: 32B D3D FVF (float3 pos @ +0, unit float3 norm @ +12, float2 uv @ +24)
- *   Followed directly by uint16 triangle-list (or strip) index buffers.
+ * Parse Smilebit Xbox GMDB and MDLB model archives:
+ *   GMDB: 0x00 "GMDB", u32 rootOffset (0x20), u32 groupCount, u32 nodeCount, u32 tailOffset
+ *   MDLB: 0x00 "MDLB", u32 nodeCount,         u32 groupCount, u32 flags,     (rootOffset = 0x10)
+ * Both share the 0x80-byte node struct (meshPtr, matPtr, bounding sphere, TRS, t60/t64 stack),
+ * 0x20-byte D3D8 FVF draw headers, and uint16 D3DPT_TRIANGLESTRIP index buffers.
  */
 function parseSmilebitGmdb(name: string, buffer: ArrayBuffer): ModelArchive | null {
   const bytes = new Uint8Array(buffer);
   const view = new DataView(buffer);
   const byteLen = buffer.byteLength;
   if (byteLen < 0x20) return null;
-  if (readAscii(bytes, 0, 4) !== 'GMDB') return null;
+  const magic = readAscii(bytes, 0, 4);
+  if (magic !== 'GMDB' && magic !== 'MDLB') return null;
 
-  const rootOffset = view.getUint32(0x04, true);
-  const groupCount = view.getUint32(0x08, true);
-  const nodeCount = view.getUint32(0x0c, true);
-  const tailOffset = view.getUint32(0x10, true);
+  const isMdlb = magic === 'MDLB';
+  const rootOffset = isMdlb ? 0x10 : view.getUint32(0x04, true);
+  const groupCount = isMdlb ? view.getUint32(0x08, true) : view.getUint32(0x08, true);
+  const nodeCount = isMdlb ? view.getUint32(0x04, true) : view.getUint32(0x0c, true);
+  const tailOffset = isMdlb ? byteLen : view.getUint32(0x10, true);
   const scanEnd =
     tailOffset > rootOffset && tailOffset <= byteLen ? tailOffset : byteLen;
 
-  // 1. Try decoding the GMDB node hierarchy for exact transforms & meshPtr ownership
+  // 1. Try decoding the node hierarchy for exact transforms & meshPtr ownership
   const nodeTable = detectGmdbNodeTable(view, byteLen, rootOffset, nodeCount, tailOffset);
 
   // 2. Prefer exact D3D8 FVF draw headers (eliminates false positives & gives exact vOff/vCnt)
@@ -1571,7 +2070,10 @@ function parseSmilebitGmdb(name: string, buffer: ArrayBuffer): ModelArchive | nu
       let topology: 'triangles' | 'tristrip' = 'triangles';
       let coverage = 1;
 
-      const exactIbOff = h.ptr2 >= 0x20 ? h.ptr2 + 0x20 : 0;
+      const fvfLayout = decodeD3dFvfLayout(h.fvf);
+      // GMDB uses a 0x20-byte preamble before the IB (ptr2 + 0x20); MDLB uses a 0x10-byte preamble (ptr2 + 0x10)
+      const ibPre = isMdlb ? 0x10 : 0x20;
+      const exactIbOff = h.ptr2 >= ibPre ? h.ptr2 + ibPre : 0;
       if (
         exactIbOff >= vbEnd &&
         h.count2 >= 3 &&
@@ -1579,18 +2081,9 @@ function parseSmilebitGmdb(name: string, buffer: ArrayBuffer): ModelArchive | nu
       ) {
         idxOffset = exactIbOff;
         idxCount = h.count2;
-        // Detect triangle strip vs list from degenerate ratio
-        let listDeg = 0;
-        let listTri = 0;
-        const sampleLen = Math.min(idxCount, 180);
-        for (let k = 0; k + 2 < sampleLen; k += 3) {
-          const a = view.getUint16(exactIbOff + k * 2, true);
-          const b = view.getUint16(exactIbOff + (k + 1) * 2, true);
-          const c = view.getUint16(exactIbOff + (k + 2) * 2, true);
-          listTri++;
-          if (a === b || b === c || a === c) listDeg++;
-        }
-        topology = listTri > 0 && listDeg > listTri * 0.25 ? 'tristrip' : 'triangles';
+        // Smilebit Xbox GMDB/MDLB FVF draw blocks store D3DPT_TRIANGLESTRIP index streams
+        // (verified on gn.mdb, ac2.mdb, and ev_kelly_lev3.mdb)
+        topology = 'tristrip';
       } else {
         const idx = findGmdbIndexBuffer(view, nextBound, vbEnd, h.vertexCount);
         if (idx) {
@@ -1601,20 +2094,25 @@ function parseSmilebitGmdb(name: string, buffer: ArrayBuffer): ModelArchive | nu
         }
       }
 
-      // Match node owning this draw header (node.meshPtr == headerOffset - 0x20)
+      // Match node owning this draw header (prefer exact meshPtr + preamble offset, else closest <= 0x80)
       let matchedNode: GmdbNode | undefined;
       if (nodeTable) {
-        matchedNode = nodeTable.nodes.find(
-          (n) => n.meshPtr > 0 && h.headerOffset >= n.meshPtr && h.headerOffset - n.meshPtr <= 0x80
-        );
+        const expectedDiff = isMdlb ? 0x10 : 0x20;
+        matchedNode =
+          nodeTable.nodes.find((n) => n.meshPtr > 0 && h.headerOffset - n.meshPtr === expectedDiff) ??
+          nodeTable.nodes
+            .filter(
+              (n) => n.meshPtr > 0 && h.headerOffset >= n.meshPtr && h.headerOffset - n.meshPtr <= 0x80
+            )
+            .sort((a, b) => (h.headerOffset - a.meshPtr) - (h.headerOffset - b.meshPtr))[0];
       }
 
       items.push({
         vertexOffset: h.vertexOffset,
         vertexCount: h.vertexCount,
         stride: h.stride,
-        normOff: 12,
-        uvOff: h.stride >= 32 ? 24 : null,
+        normOff: fvfLayout.valid ? fvfLayout.normOff : 12,
+        uvOff: fvfLayout.valid ? fvfLayout.uvOff : h.stride >= 32 ? 24 : null,
         indexOffset: idxOffset,
         indexCount: idxCount,
         topology,
@@ -1720,8 +2218,9 @@ function parseSmilebitGmdb(name: string, buffer: ArrayBuffer): ModelArchive | nu
       status: built.warning ? 'warning' : 'ok',
       statusNote:
         built.warning ??
-        `GMDB ${it.stride}B FVF @ ${formatHexOffset(it.vertexOffset)}${it.sourceHeaderOffset !== null ? ` (hdr ${formatHexOffset(it.sourceHeaderOffset)})` : ''}${it.worldMatrix ? ' · node xform' : ''}`,
+        `${magic} ${it.stride}B FVF @ ${formatHexOffset(it.vertexOffset)}${it.sourceHeaderOffset !== null ? ` (hdr ${formatHexOffset(it.sourceHeaderOffset)})` : ''}${it.worldMatrix ? ' · node xform' : ''}`,
       isModified: false,
+      nodeIndex: it.nodeIndex,
       worldMatrix: it.worldMatrix,
     });
     slotNames.push(`Slot ${i} · ${label}`);
@@ -1731,6 +2230,18 @@ function parseSmilebitGmdb(name: string, buffer: ArrayBuffer): ModelArchive | nu
       probe: { ...probe },
     });
   });
+
+  const skeletonNodes: SkeletonNodeInfo[] | undefined =
+    nodeTable && nodeTable.confidence >= 0.6
+      ? nodeTable.nodes.map((n) => ({
+          index: n.index,
+          parentIndex: n.parentIndex,
+          pos: n.pos,
+          rot: n.rot,
+          scale: n.scale,
+          worldMatrix: n.worldMatrix,
+        }))
+      : undefined;
 
   const totalTris = subMeshes.reduce((s, m) => s + m.triangleCount, 0);
   const transformedCount = items.filter((it) => it.worldMatrix).length;
@@ -1748,20 +2259,154 @@ function parseSmilebitGmdb(name: string, buffer: ArrayBuffer): ModelArchive | nu
     buffer,
     subMeshes,
     materialSlotNames: slotNames,
-    summary: `GMDB · ${subMeshes.length} mesh${subMeshes.length === 1 ? '' : 'es'} · ${totalTris.toLocaleString()} tris`,
+    skeletonNodes,
+    summary: `${magic} · ${subMeshes.length} mesh${subMeshes.length === 1 ? '' : 'es'} · ${totalTris.toLocaleString()} tris`,
     diagnostics: {
       magicHex,
-      magicAscii: 'GMDB',
+      magicAscii: magic,
       entropy: computeEntropy(bytes),
       detectedPointers: collectHeaderPointers(view, byteLen),
       asciiHints: extractAsciiHints(bytes, Math.min(byteLen, 0x1000)),
       candidates,
       notes: [
-        `Smilebit GMDB: root=${formatHexOffset(rootOffset)}, groups=${groupCount}, nodes=${nodeCount}, tail=${formatHexOffset(tailOffset)}${nodeTable ? ` (node stride ${formatHexOffset(nodeTable.stride)}, conf ${Math.round(nodeTable.confidence * 100)}%)` : ''}.`,
-        `Extracted ${subMeshes.length} mesh${subMeshes.length === 1 ? '' : 'es'} (${totalTris.toLocaleString()} tris${fvfHeaders.length >= 2 ? ' via D3DFVF draw headers' : ''}${transformedCount > 0 ? `, ${transformedCount} node transforms applied` : ''}).`,
+        `Smilebit ${magic}: root=${formatHexOffset(rootOffset)}, groups=${groupCount}, nodes=${nodeCount}, tail=${formatHexOffset(tailOffset)}${nodeTable ? ` (node stride ${formatHexOffset(nodeTable.stride)}, conf ${Math.round(nodeTable.confidence * 100)}%)` : ''}.`,
+        `Extracted ${subMeshes.length} mesh${subMeshes.length === 1 ? '' : 'es'} (${totalTris.toLocaleString()} tris${fvfHeaders.length >= 2 ? ' via D3DFVF draw headers' : ' via unit-normal stream scan'}${transformedCount > 0 ? `, ${transformedCount} node transforms applied` : ''}).`,
       ],
     },
   };
+}
+
+function isValidEmbeddedModelHeader(
+  bytes: Uint8Array,
+  view: DataView,
+  off: number,
+  byteLen: number
+): 'MDLB' | 'GMDB' | null {
+  if (off + 0x40 > byteLen) return null;
+  const b0 = bytes[off];
+  const b1 = bytes[off + 1];
+  const b2 = bytes[off + 2];
+  const b3 = bytes[off + 3];
+
+  // "MDLB" (4D 44 4C 42)
+  if (b0 === 0x4d && b1 === 0x44 && b2 === 0x4c && b3 === 0x42) {
+    const nodeCount = view.getUint32(off + 0x04, true);
+    const groupCount = view.getUint32(off + 0x08, true);
+    const flags = view.getUint32(off + 0x0c, true);
+    if (nodeCount < 1 || nodeCount > 512 || groupCount > 64 || flags > 0x10000) return null;
+    if (off + 0x10 + 0x4c > byteLen) return null;
+    const sx = view.getFloat32(off + 0x10 + 0x40, true);
+    const sy = view.getFloat32(off + 0x10 + 0x44, true);
+    const sz = view.getFloat32(off + 0x10 + 0x48, true);
+    if (!isValidScaleTriple(sx, sy, sz)) return null;
+    return 'MDLB';
+  }
+
+  // "GMDB" (47 4D 44 42)
+  if (b0 === 0x47 && b1 === 0x4d && b2 === 0x44 && b3 === 0x42) {
+    const rootOff = view.getUint32(off + 0x04, true);
+    const groupCount = view.getUint32(off + 0x08, true);
+    const nodeCount = view.getUint32(off + 0x0c, true);
+    const tailOff = view.getUint32(off + 0x10, true);
+    if (rootOff !== 0x20 || groupCount > 64 || nodeCount < 1 || nodeCount > 512) return null;
+    if (tailOff <= 0x20 || off + tailOff > byteLen) return null;
+    return 'GMDB';
+  }
+
+  return null;
+}
+
+/**
+ * Unpack Smilebit Xbox MDBP ("MDB Package", .mdp) archives verified on dragon_fighter.mdp:
+ *   0x00: "MDBP", u32 count, u32 zero, u32 zero
+ *   0x10: u32 firstEntrySize, u32 flags (0x100), ...
+ *   0x20: embedded "MDLB" (or "GMDB") sub-model(s)
+ */
+function parseSmilebitMdbp(name: string, buffer: ArrayBuffer): ModelArchive[] | null {
+  const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+  const byteLen = buffer.byteLength;
+  if (byteLen < 0x60) return null;
+  if (readAscii(bytes, 0, 4) !== 'MDBP') return null;
+
+  const declaredCount = view.getUint32(0x04, true);
+  const entries: { start: number; end: number; magic: 'MDLB' | 'GMDB' }[] = [];
+
+  // 1. Try chained 0x20-byte header walk starting at 0x0000 (sub-model @ off+0x20, size @ off+0x10)
+  let walkOff = 0;
+  let guard = 0;
+  while (walkOff + 0x40 <= byteLen && guard < 128) {
+    guard++;
+    const subStart = walkOff + 0x20;
+    const subMagic = isValidEmbeddedModelHeader(bytes, view, subStart, byteLen);
+    if (!subMagic) break;
+    const entrySize = view.getUint32(walkOff + 0x10, true);
+    if (entrySize >= 0x40 && subStart + entrySize <= byteLen) {
+      entries.push({ start: subStart, end: subStart + entrySize, magic: subMagic });
+      const nextWalk = Math.ceil((subStart + entrySize) / 0x10) * 0x10;
+      if (nextWalk <= walkOff) break;
+      walkOff = nextWalk;
+    } else {
+      break;
+    }
+  }
+
+  // 2. Fallback: scan 0x10-aligned offsets for all valid embedded MDLB/GMDB headers
+  if (entries.length === 0 || (declaredCount > 0 && declaredCount <= 64 && entries.length < declaredCount)) {
+    const found: { start: number; magic: 'MDLB' | 'GMDB' }[] = [];
+    const scanStart = entries.length > 0 ? entries[entries.length - 1].end : 0x20;
+    const kept = [...entries];
+    for (let off = Math.ceil(scanStart / 0x10) * 0x10; off + 0x40 <= byteLen; off += 0x10) {
+      const m = isValidEmbeddedModelHeader(bytes, view, off, byteLen);
+      if (!m) continue;
+      // Avoid duplicate match within the same header region
+      if (found.length > 0 && off - found[found.length - 1].start < 0x80) continue;
+      found.push({ start: off, magic: m });
+      if (kept.length + found.length >= 64) break;
+    }
+    if (found.length > 0) {
+      for (let i = 0; i < found.length; i++) {
+        const start = found[i].start;
+        const end = i + 1 < found.length ? found[i + 1].start : byteLen;
+        kept.push({ start, end, magic: found[i].magic });
+      }
+      entries.length = 0;
+      entries.push(...kept);
+    }
+  }
+
+  if (entries.length === 0) return null;
+
+  const baseStem = getRawStem(name);
+  const baseNormStem = normalizeAssetStem(name);
+  const parsed: ModelArchive[] = [];
+
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const slice = buffer.slice(e.start, e.end);
+    const label = entries.length > 1 ? `${name} [${i + 1}/${entries.length}]` : name;
+    const sub = parseSmilebitGmdb(label, slice);
+    if (!sub) continue;
+    sub.stem = baseStem;
+    sub.normalizedStem = baseNormStem;
+    sub.summary = `${e.magic} (${i + 1}/${entries.length}) · ${sub.subMeshes.length} mesh${sub.subMeshes.length === 1 ? '' : 'es'} · ${sub.subMeshes.reduce((s, m) => s + m.triangleCount, 0).toLocaleString()} tris`;
+    sub.diagnostics.notes.unshift(
+      `Smilebit MDBP package: ${name} (declared=${declaredCount}, part ${i + 1}/${entries.length} @ ${formatHexOffset(e.start)}..${formatHexOffset(e.end)}, ${e.end - e.start} bytes).`
+    );
+    parsed.push(sub);
+  }
+
+  return parsed.length > 0 ? parsed : null;
+}
+
+export async function parseModelArchives(
+  name: string,
+  buffer: ArrayBuffer,
+  isSample = false
+): Promise<ModelArchive[]> {
+  const mdbp = parseSmilebitMdbp(name, buffer);
+  if (mdbp) return mdbp;
+  return [await parseModelArchive(name, buffer, isSample)];
 }
 
 export async function parseModelArchive(
@@ -1777,6 +2422,8 @@ export async function parseModelArchive(
   if (gvmd) return gvmd;
   const mtnb = parseSmilebitMtnb(name, buffer);
   if (mtnb) return mtnb;
+  const mdbp = parseSmilebitMdbp(name, buffer);
+  if (mdbp) return mdbp[0];
   const gmdb = parseSmilebitGmdb(name, buffer);
   if (gmdb) return gmdb;
   const kind: ModelFileKind = ext === 'mtb' ? 'mtb' : 'mdb';
@@ -1833,16 +2480,20 @@ export function formatModelDiagnosticHex(
   lines.push('Header @ 0x0000:');
   lines.push(...dumpHexLines(bytes, 0, 128, 4));
 
-  // For GMDB files, include decoded node table, raw node/material hex, and D3DFVF draw headers
-  if (model.diagnostics.magicAscii === 'GMDB' && bytes.length >= 0x28) {
+  // For GMDB and MDLB files, include decoded node table, raw node/material hex, and D3DFVF draw headers
+  if (
+    (model.diagnostics.magicAscii === 'GMDB' || model.diagnostics.magicAscii === 'MDLB') &&
+    bytes.length >= 0x28
+  ) {
     const view = new DataView(model.buffer);
-    const rootOff = view.getUint32(0x04, true);
+    const isMdlb = model.diagnostics.magicAscii === 'MDLB';
+    const rootOff = isMdlb ? 0x10 : view.getUint32(0x04, true);
     const groupCnt = view.getUint32(0x08, true);
-    const nodeCnt = view.getUint32(0x0c, true);
-    const tailOff = view.getUint32(0x10, true);
+    const nodeCnt = isMdlb ? view.getUint32(0x04, true) : view.getUint32(0x0c, true);
+    const tailOff = isMdlb ? bytes.length : view.getUint32(0x10, true);
     const scanEnd = tailOff > rootOff && tailOff <= bytes.length ? tailOff : bytes.length;
     lines.push(
-      `GMDB Header: root=${formatHexOffset(rootOff)}, groups=${groupCnt}, nodes=${nodeCnt}, tail=${formatHexOffset(tailOff)}`
+      `${model.diagnostics.magicAscii} Header: root=${formatHexOffset(rootOff)}, groups=${groupCnt}, nodes=${nodeCnt}, tail=${formatHexOffset(tailOff)}`
     );
     const nt = detectGmdbNodeTable(view, bytes.length, rootOff, nodeCnt, tailOff);
     if (nt) {
@@ -1872,21 +2523,67 @@ export function formatModelDiagnosticHex(
       lines.push(`FVF Draw Headers (${fvfH.length}):`);
       for (const h of fvfH.slice(0, 18)) {
         lines.push(
-          `  hdr=${formatHexOffset(h.headerOffset)} v=${h.vertexCount} p2=${formatHexOffset(h.ptr2)} c2=${h.count2} tex=${h.texIdx} flg=${h.flags}`
+          `  hdr=${formatHexOffset(h.headerOffset)} v=${h.vertexCount} fvf=0x${h.fvf.toString(16).toUpperCase().padStart(4, '0')} str=${h.stride} p2=${formatHexOffset(h.ptr2)} c2=${h.count2} tex=${h.texIdx} flg=${h.flags}`
         );
       }
     }
     if (model.subMeshes.length > 0) {
       lines.push(`Detected Meshes (${model.subMeshes.length}):`);
-      for (const sm of model.subMeshes.slice(0, 24)) {
+      let totalAccounted = 0;
+      const usedSpans: { start: number; end: number; label: string }[] = [];
+      for (const sm of model.subMeshes) {
         const sp = sm.probe;
         const vbEnd = sp.vertexOffset + sp.vertexCount * sp.vertexStride;
+        const ibEnd =
+          sp.indexOffset !== null ? sp.indexOffset + sp.indexCount * sp.indexStride : vbEnd;
+        const end = Math.max(vbEnd, ibEnd);
+        totalAccounted += Math.max(0, vbEnd - sp.vertexOffset) + (sp.indexOffset !== null ? sp.indexCount * sp.indexStride : 0);
+        usedSpans.push({ start: Math.max(0, sp.vertexOffset - 0x20), end, label: sm.name });
         const bStr = sm.bounds
           ? ` sz=(${sm.bounds.size.map((v) => v.toFixed(1)).join(',')}) c=(${sm.bounds.center.map((v) => v.toFixed(1)).join(',')})`
           : '';
+        const flagNote = sm.triangleCount === 0 ? ' [0T]' : sm.status === 'warning' ? ' [WARN]' : '';
         lines.push(
-          `  ${sm.name}: v=${formatHexOffset(sp.vertexOffset)}..${formatHexOffset(vbEnd)} (${sp.vertexCount}v) i=${sp.indexOffset !== null ? formatHexOffset(sp.indexOffset) : 'none'} (${sm.triangleCount}t)${sm.worldMatrix ? ' [X]' : ''}${bStr}`
+          `  ${sm.name}: v=${formatHexOffset(sp.vertexOffset)}..${formatHexOffset(vbEnd)} (${sp.vertexCount}v/${sp.vertexStride}B) i=${sp.indexOffset !== null ? formatHexOffset(sp.indexOffset) : 'none'}(${sp.indexCount}i/${sp.topology === 'tristrip' ? 'S' : 'L'}=${sm.triangleCount}t)${sm.worldMatrix ? ' [X]' : ''}${flagNote}${bStr}`
         );
+      }
+
+      // Report largest unaccounted byte gaps inside the geometry section (helps spot skipped draw blocks)
+      const dataStart = nt ? rootOff + nt.stride * nodeCnt : rootOff;
+      usedSpans.sort((a, b) => a.start - b.start);
+      const gaps: { start: number; end: number; size: number }[] = [];
+      let cursor = dataStart;
+      for (const sp of usedSpans) {
+        if (sp.start > cursor + 0x40) {
+          gaps.push({ start: cursor, end: sp.start, size: sp.start - cursor });
+        }
+        if (sp.end > cursor) cursor = sp.end;
+      }
+      if (scanEnd > cursor + 0x40) {
+        gaps.push({ start: cursor, end: scanEnd, size: scanEnd - cursor });
+      }
+      const bigGaps = gaps.sort((a, b) => b.size - a.size).slice(0, 6);
+      lines.push(
+        `Accounted VB+IB: ${totalAccounted}B / ${bytes.length}B (${Math.round((totalAccounted / Math.max(1, bytes.length)) * 100)}%) | Gaps >=64B: ${gaps.length}`
+      );
+      for (const g of bigGaps) {
+        lines.push(`  GAP ${formatHexOffset(g.start)}..${formatHexOffset(g.end)} (${g.size}B)`);
+        if (g.size >= 0x80) {
+          lines.push(...dumpHexLines(bytes, g.start, Math.min(64, g.size), 6));
+        }
+      }
+    }
+    if (nt) {
+      const matchedNodes = new Set(model.subMeshes.map((s) => s.nodeIndex).filter((v) => v !== undefined));
+      const unmatched = nt.nodes.filter((n) => n.meshPtr > 0 && !matchedNodes.has(n.index));
+      if (unmatched.length > 0) {
+        lines.push(`Unmatched Nodes w/ meshPtr (${unmatched.length}):`);
+        for (const n of unmatched.slice(0, 10)) {
+          lines.push(`  N${n.index}: meshPtr=${formatHexOffset(n.meshPtr)} matPtr=${formatHexOffset(n.matPtr)}`);
+          if (n.meshPtr + 0x40 <= bytes.length) {
+            lines.push(...dumpHexLines(bytes, n.meshPtr, 64, 6));
+          }
+        }
       }
     }
   }
@@ -1909,5 +2606,53 @@ export function formatModelDiagnosticHex(
     }
   }
 
+  return lines.join('\n');
+}
+
+/**
+ * Format MTNB header, clip table, and sample track bytes for clipboard diagnostics.
+ */
+export function formatMtbDiagnosticHex(
+  mtb: ModelArchive,
+  activeClipIndex = 0,
+  quatOrderOverride: QuatOrder = 'auto'
+): string {
+  const bytes = new Uint8Array(mtb.buffer);
+  const view = new DataView(mtb.buffer);
+  const lines: string[] = [];
+  lines.push(`MTB File: ${mtb.name} (${mtb.byteLength} bytes / ${formatHexOffset(mtb.byteLength)})`);
+  lines.push(
+    `Magic: "${mtb.diagnostics.magicAscii}" (${mtb.diagnostics.magicHex}) | Clips: ${mtb.motionClips?.length ?? 0} | QuatOverride: ${quatOrderOverride}`
+  );
+  lines.push('Header @ 0x0000:');
+  lines.push(...dumpHexLines(bytes, 0, Math.min(bytes.length, 0x160), 4));
+
+  const clips = mtb.motionClips ?? [];
+  if (clips.length > 0) {
+    lines.push(`Clip Table (${clips.length}):`);
+    for (const c of clips) {
+      const dec = c.decoded;
+      lines.push(
+        `  #${String(c.index).padStart(2, '0')}: dOff=${formatHexOffset(c.dataOffset)} tOff=${formatHexOffset(c.tableOffset)} nodes=${c.nodeCount} k=${c.keyCount} fps=${c.fps} flg=${c.flags} dur=${c.durationFrames} ext=${c.extra !== undefined ? formatHexOffset(c.extra) : '-'} | ${dec ? `${dec.layoutKind} base=+${formatHexOffset(dec.offsetBase)} qOk=${Math.round(dec.quatValidRatio * 100)}% ord=${dec.detectedQuatOrder} tracks=${dec.tracks.length} frames=${dec.totalFrames}` : 'none'}`
+      );
+    }
+
+    const sel = clips.find((c) => c.index === activeClipIndex) ?? clips[0];
+    const dOff = sel.decoded?.resolvedDataOffset ?? sel.dataOffset;
+    const tOff = sel.decoded?.resolvedTableOffset ?? sel.tableOffset;
+
+    if (dOff < bytes.length) {
+      lines.push(`Clip #${sel.index} Data @ ${formatHexOffset(dOff)}:`);
+      lines.push(...dumpHexLines(bytes, dOff, 96, 6));
+    }
+    if (tOff < bytes.length) {
+      lines.push(`Clip #${sel.index} Table @ ${formatHexOffset(tOff)}:`);
+      lines.push(...dumpHexLines(bytes, tOff, 96, 6));
+      const sampleCount = Math.min(32, Math.floor((bytes.length - tOff) / 2));
+      const vals: number[] = [];
+      for (let i = 0; i < sampleCount; i++) vals.push(view.getUint16(tOff + i * 2, true));
+      lines.push(`Clip #${sel.index} Table uint16[0..${sampleCount - 1}]: ${vals.join(', ')}`);
+    }
+  }
   return lines.join('\n');
 }

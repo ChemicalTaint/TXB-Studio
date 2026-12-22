@@ -27,7 +27,7 @@ import {
 import {
   buildSubMeshGeometryData,
   isModelFilename,
-  parseModelArchive,
+  parseModelArchives,
 } from './lib/modelParser';
 import { autoAssignMaterialSlots, computeModelLinks } from './lib/modelLinker';
 import { generatePairedGunValkyrieSample } from './lib/modelSample';
@@ -186,7 +186,13 @@ export default function App() {
           }
           cleaned[slot] = v;
         }
-        const assigned = autoAssignMaterialSlots(m, modelLinks[m.id], textures, cleaned);
+        const assigned = autoAssignMaterialSlots(
+          m,
+          modelLinks[m.id],
+          textures,
+          cleaned,
+          archives.length === 1 && /\.txb$/i.test(archives[0].name)
+        );
         if (
           Object.keys(assigned).length !== Object.keys(current).length ||
           Object.entries(assigned).some(([k, v]) => current[Number(k)] !== v)
@@ -197,7 +203,7 @@ export default function App() {
       }
       return changed ? next : prev;
     });
-  }, [models, modelLinks, textures]);
+  }, [models, modelLinks, textures, archives]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -235,8 +241,8 @@ export default function App() {
 
         const addedModels: ModelArchive[] = [];
         for (const item of mdlItems) {
-          const parsedModel = await parseModelArchive(item.name, item.buffer, item.isSample);
-          addedModels.push(parsedModel);
+          const parsedModels = await parseModelArchives(item.name, item.buffer, item.isSample);
+          addedModels.push(...parsedModels);
         }
 
         if (addedArchives.length > 0) {
@@ -407,11 +413,18 @@ export default function App() {
     (modelId: string) => {
       const model = models.find((m) => m.id === modelId);
       if (!model) return;
-      const assigned = autoAssignMaterialSlots(model, modelLinks[modelId], textures, {});
+      const singleTxbFallback = archives.length === 1 && /\.txb$/i.test(archives[0].name);
+      const assigned = autoAssignMaterialSlots(
+        model,
+        modelLinks[modelId],
+        textures,
+        {},
+        singleTxbFallback
+      );
       setSlotMaps((prev) => ({ ...prev, [modelId]: assigned }));
       showToast('ok', `Auto-matched material slots for ${model.name}.`);
     },
-    [modelLinks, models, showToast, textures]
+    [archives, modelLinks, models, showToast, textures]
   );
 
   const handleUpdateSubMeshProbe = useCallback(
@@ -914,7 +927,7 @@ export default function App() {
               Drop files to add them to your session
             </p>
             <p className="mt-1 text-xs font-mono text-ink-muted">
-              .txb · .mdb · .mtb · .tm2 · .dds · .gim · .bin
+              .txb · .mdb · .mdp · .mtb · .tm2 · .dds · .gim · .bin
             </p>
           </div>
         </div>
