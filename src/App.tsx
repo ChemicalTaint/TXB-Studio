@@ -26,7 +26,9 @@ import {
 } from './types/models';
 import {
   buildSubMeshGeometryData,
+  extractMultNormModels,
   isModelFilename,
+  isMultNormBuffer,
   parseModelArchives,
 } from './lib/modelParser';
 import { autoAssignMaterialSlots, computeModelLinks } from './lib/modelLinker';
@@ -233,13 +235,20 @@ export default function App() {
 
         const addedArchives: SourceArchive[] = [];
         const addedTextures: TextureEntry[] = [];
+        const addedModels: ModelArchive[] = [];
         for (const item of texItems) {
           const parsed = await parseArchiveBuffer(item.name, item.buffer, item.isSample);
           addedArchives.push(parsed.archive);
           addedTextures.push(...parsed.textures);
+          // JSRF MULT/NORM .dat bundles can carry both textures and embedded MDLB/GMDB models
+          if (isMultNormBuffer(item.buffer)) {
+            const bundledModels = extractMultNormModels(item.name, item.buffer);
+            if (bundledModels && bundledModels.length > 0) {
+              addedModels.push(...bundledModels);
+            }
+          }
         }
 
-        const addedModels: ModelArchive[] = [];
         for (const item of mdlItems) {
           const parsedModels = await parseModelArchives(item.name, item.buffer, item.isSample);
           addedModels.push(...parsedModels);
@@ -927,7 +936,7 @@ export default function App() {
               Drop files to add them to your session
             </p>
             <p className="mt-1 text-xs font-mono text-ink-muted">
-              .txb · .mdb · .mdp · .mtb · .tm2 · .dds · .gim · .bin
+              .txb · .dat · .mdb · .mdp · .mtb · .tm2 · .dds · .gim · .bin
             </p>
           </div>
         </div>

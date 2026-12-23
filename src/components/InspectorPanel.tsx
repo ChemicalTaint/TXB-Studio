@@ -155,6 +155,47 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           .join(', ')}${offs.length > 24 ? ' ...' : ''}`
       );
     }
+    // Walk Smilebit JSRF MULT/NORM section chains so hidden sub-sections can be inspected
+    if (
+      bytes.length >= 0x30 &&
+      ((bytes[0] === 0x4d && bytes[1] === 0x55 && bytes[2] === 0x4c && bytes[3] === 0x54) ||
+        (bytes[0] === 0x4e && bytes[1] === 0x4f && bytes[2] === 0x52 && bytes[3] === 0x4d))
+    ) {
+      const dv = new DataView(archive.buffer);
+      const count = dv.getUint32(4, true);
+      const magic = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
+      lines.push(`${magic} Sections (declared=${count}):`);
+      let descOff = 0x10;
+      for (let i = 0; i < Math.min(count, 16) && descOff + 0x10 <= bytes.length; i++) {
+        const dataRel = dv.getUint32(descOff, true);
+        const nextRel = dv.getUint32(descOff + 4, true);
+        const dataSize = dv.getUint32(descOff + 8, true);
+        const start = dataRel;
+        const subMagic =
+          start + 4 <= bytes.length
+            ? String.fromCharCode(bytes[start], bytes[start + 1], bytes[start + 2], bytes[start + 3]).replace(
+                /[^\x20-\x7E]/g,
+                '.'
+              )
+            : '';
+        lines.push(
+          `  [${i}] desc=${formatHexOffset(descOff)} data=${formatHexOffset(start)} size=${formatHexOffset(dataSize)} (${dataSize}B) next=${formatHexOffset(nextRel)} magic="${subMagic}"`
+        );
+        const dumpEnd = Math.min(bytes.length, start + Math.min(dataSize, 96));
+        for (let r = start; r < dumpEnd; r += 16) {
+          const slice = bytes.subarray(r, Math.min(r + 16, dumpEnd));
+          const hex = Array.from(slice)
+            .map((b) => b.toString(16).toUpperCase().padStart(2, '0'))
+            .join(' ');
+          const asc = Array.from(slice)
+            .map((b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : '.'))
+            .join('');
+          lines.push(`    ${r.toString(16).toUpperCase().padStart(6, '0')}: ${hex.padEnd(47, ' ')}  ${asc}`);
+        }
+        if (i + 1 >= count || nextRel === 0 || nextRel <= descOff || nextRel + 0x10 > bytes.length) break;
+        descOff = nextRel;
+      }
+    }
     if (entry) {
       lines.push(
         `Selected Entry: ${entry.name} (${entry.containerType}, ${entry.params.width}x${entry.params.height}, ${entry.params.pixelFormat}, swizzle=${entry.params.swizzleMode}, hdr=${formatHexOffset(entry.headerOffset)}, px=${formatHexOffset(entry.params.pixelOffset)}, mips=${entry.mipmapCount})`

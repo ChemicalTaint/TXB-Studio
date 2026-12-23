@@ -2237,6 +2237,301 @@ export function analyzeArchiveDiagnostics(buffer: ArrayBuffer): ArchiveDiagnosti
   };
 }
 
+interface MultNormChunk {
+  index: number;
+  start: number;
+  size: number;
+  end: number;
+}
+
+function isPow2InRange(n: number, min = 4, max = 2048): boolean {
+  return n >= min && n <= max && (n & (n - 1)) === 0;
+}
+
+function expectedMipChainBytes(
+  width: number,
+  height: number,
+  mipCount: number,
+  format: PixelFormat
+): number {
+  const levels = Math.max(1, Math.min(13, mipCount));
+  let total = 0;
+  let w = width;
+  let h = height;
+  for (let i = 0; i < levels; i++) {
+    if (format === 'DXT1') {
+      total += Math.max(1, Math.ceil(w / 4)) * Math.max(1, Math.ceil(h / 4)) * 8;
+    } else if (format === 'DXT3' || format === 'DXT5') {
+      total += Math.max(1, Math.ceil(w / 4)) * Math.max(1, Math.ceil(h / 4)) * 16;
+    } else if (
+      format === 'RGBA8888' ||
+      format === 'BGRA8888' ||
+      format === 'BGRX8888' ||
+      format === 'ABGR8888'
+    ) {
+      total += w * h * 4;
+    } else if (
+      format === 'RGB565' ||
+      format === 'RGBA5551' ||
+      format === 'ARGB1555' ||
+      format === 'ABGR1555' ||
+      format === 'RGBA4444' ||
+      format === 'ARGB4444' ||
+      format === 'LA88'
+    ) {
+      total += w * h * 2;
+    } else {
+      total += w * h;
+    }
+    if (w === 1 && h === 1) break;
+    w = Math.max(1, w >> 1);
+    h = Math.max(1, h >> 1);
+  }
+  return total;
+}
+
+function walkMultNormChunks(
+  bytes: Uint8Array,
+  view: DataView,
+  baseOffset: number,
+  maxEnd: number
+): MultNormChunk[] | null {
+  if (baseOffset + 0x20 > maxEnd) return null;
+  const m0 = bytes[baseOffset];
+  const m1 = bytes[baseOffset + 1];
+  const m2 = bytes[baseOffset + 2];
+  const m3 = bytes[baseOffset + 3];
+  const isMult = m0 === 0x4d && m1 === 0x55 && m2 === 0x4c && m3 === 0x54;
+  const isNorm = m0 === 0x4e && m1 === 0x4f && m2 === 0x52 && m3 === 0x4d;
+  if (!isMult && !isNorm) return null;
+
+  const count = view.getUint32(baseOffset + 4, true);
+  if (count < 1 || count > 4096) return null;
+
+  const chunks: MultNormChunk[] = [];
+  let descOff = baseOffset + 0x10;
+  for (let i = 0; i < count; i++) {
+    if (descOff + 0x10 > maxEnd) break;
+    const dataRel = view.getUint32(descOff, true);
+    const nextRel = view.getUint32(descOff + 4, true);
+    const dataSize = view.getUint32(descOff + 8, true);
+    const start = baseOffset + dataRel;
+    const end = Math.min(maxEnd, start + dataSize);
+    if (dataSize > 0 && start >= baseOffset + 0x20 && start < maxEnd && end <= maxEnd) {
+      chunks.push({ index: i, start, size: dataSize, end });
+    }
+    if (i + 1 >= count) break;
+    if (nextRel === 0 || baseOffset + nextRel <= descOff || baseOffset + nextRel + 0x10 > maxEnd) {
+      break;
+    }
+    descOff = baseOffset + nextRel;
+  }
+  return chunks;
+}
+
+/**
+ * Scan Smilebit Jet Set Radio Future MULT/NORM containers (e.g. Akumu.dat):
+ * Both MULT and NORM use a linked chain of 0x10-byte descriptors:
+ *   +0x00: u32 dataRelOffset (from MULT/NORM header)
+ *   +0x04: u32 nextDescRelOffset (from MULT/NORM header)
+ *   +0x08: u32 dataSize
+ * Leaf texture entries inside NORM store:
+ *   +0x00..+0x0F: u32 textureId + padding
+ *   +0x10..+0x1F: Smilebit TXRB texture header (u32 dim @+0x14, u8 fmt @+0x18, u8 b9 @+0x19, u32 mips @+0x1C)
+ *   +0x20..end:   raw DXT1/DXT3/DXT5 or Morton-swizzled NV2A mipmap chain
+ */
+function scanXboxMultNorm(
+  buffer: ArrayBuffer,
+  bytes: Uint8Array,
+  view: DataView,
+  archiveId: string,
+  archiveName: string,
+  baseName: string,
+  startIndex: number
+): { entries: TextureEntry[]; consumedRanges: [number, number][]; sectionCount: number } {
+  const entries: TextureEntry[] = [];
+  const consumedRanges: [number, number][] = [];
+  const topChunks = walkMultNormChunks(bytes, view, 0, bytes.length);
+  if (!topChunks) {
+    return { entries, consumedRanges, sectionCount: 0 };
+  }
+
+  const visit = (base: number, maxEnd: number, depth: number) => {
+    if (depth > 4) return;
+    const chunks = walkMultNormChunks(bytes, view, base, maxEnd);
+    if (!chunks) return;
+
+    for (const chunk of chunks) {
+      if (chunk.size >= 0x20) {
+        const c0 = bytes[chunk.start];
+        const c1 = bytes[chunk.start + 1];
+        const c2 = bytes[chunk.start + 2];
+        const c3 = bytes[chunk.start + 3];
+        const subIsMult = c0 === 0x4d && c1 === 0x55 && c2 === 0x4c && c3 === 0x54;
+        const subIsNorm = c0 === 0x4e && c1 === 0x4f && c2 === 0x52 && c3 === 0x4d;
+        if (subIsMult || subIsNorm) {
+          visit(chunk.start, chunk.end, depth + 1);
+          continue;
+        }
+      }
+
+      // Leaf chunk: test JSRF texture layout (16B texId + 16B TXRB header + pixel bytes)
+      if (chunk.size < 0x28) continue;
+      const texId = view.getUint32(chunk.start, true);
+      const hdr = chunk.start + 0x10;
+      const dimRaw = view.getUint32(hdr + 0x04, true);
+      const w16 = view.getUint16(hdr + 0x04, true);
+      const h16 = view.getUint16(hdr + 0x06, true);
+      const fmtByte = bytes[hdr + 0x08];
+      const b9 = bytes[hdr + 0x09];
+      const mipsRaw = view.getUint32(hdr + 0x0c, true);
+      const dataStart = chunk.start + 0x20;
+      const pixelBytes = chunk.size - 0x20;
+
+      if (mipsRaw > 13) continue;
+      const mips = Math.max(1, mipsRaw);
+
+      // Build candidate (width, height) pairs
+      const dimPairs: [number, number][] = [];
+      if (h16 !== 0 && isPow2InRange(w16) && isPow2InRange(h16)) {
+        dimPairs.push([w16, h16]);
+      } else if (isPow2InRange(dimRaw)) {
+        dimPairs.push([dimRaw, dimRaw]);
+        for (const altH of [dimRaw >> 1, dimRaw << 1, dimRaw >> 2, dimRaw << 2]) {
+          if (isPow2InRange(altH)) dimPairs.push([dimRaw, altH]);
+        }
+      } else {
+        continue;
+      }
+
+      // Build candidate pixel formats ordered by Smilebit header flags
+      const fmtCandidates: { format: PixelFormat; swizzle: DecodeParams['swizzleMode']; label: string }[] = [];
+      const pushUnique = (format: PixelFormat, swizzle: DecodeParams['swizzleMode'], label: string) => {
+        if (!fmtCandidates.some((c) => c.format === format)) {
+          fmtCandidates.push({ format, swizzle, label });
+        }
+      };
+
+      if (b9 !== 0x00) {
+        if (fmtByte === 0x05) {
+          pushUnique('DXT1', 'none', 'DXT1');
+          pushUnique('DXT3', 'none', 'DXT3');
+          pushUnique('DXT5', 'none', 'DXT5');
+        } else if (fmtByte === 0x06) {
+          const vote = detectDxt3VsDxt5(bytes, dataStart, chunk.end, 'DXT3');
+          pushUnique(vote.format, 'none', vote.format);
+          pushUnique(vote.format === 'DXT3' ? 'DXT5' : 'DXT3', 'none', vote.format === 'DXT3' ? 'DXT5' : 'DXT3');
+          pushUnique('DXT1', 'none', 'DXT1');
+        } else if (fmtByte === 0x07) {
+          pushUnique('DXT5', 'none', 'DXT5');
+          pushUnique('DXT3', 'none', 'DXT3');
+          pushUnique('DXT1', 'none', 'DXT1');
+        } else {
+          pushUnique('DXT1', 'none', 'DXT1');
+          pushUnique('DXT3', 'none', 'DXT3');
+          pushUnique('DXT5', 'none', 'DXT5');
+        }
+      } else if (XBOX_NV2A_FORMAT_MAP[fmtByte]) {
+        const mapped = XBOX_NV2A_FORMAT_MAP[fmtByte];
+        pushUnique(mapped.format, mapped.swizzled ? 'xbox_morton' : 'none', mapped.label);
+      }
+      // Fallback exact-size checks for other common Xbox formats
+      pushUnique('BGRA8888', 'xbox_morton', 'BGRA8888');
+      pushUnique('BGRX8888', 'xbox_morton', 'BGRX8888');
+      pushUnique('RGB565', 'xbox_morton', 'RGB565');
+      pushUnique('ARGB4444', 'xbox_morton', 'ARGB4444');
+      pushUnique('ARGB1555', 'xbox_morton', 'ARGB1555');
+      pushUnique('A8', 'xbox_morton', 'A8');
+
+      let chosen: {
+        width: number;
+        height: number;
+        format: PixelFormat;
+        swizzle: DecodeParams['swizzleMode'];
+        label: string;
+        mipCount: number;
+      } | null = null;
+
+      // Pass 1: exact match against declared mip-chain byte length
+      for (const [w, h] of dimPairs) {
+        for (const fc of fmtCandidates) {
+          if (expectedMipChainBytes(w, h, mips, fc.format) === pixelBytes) {
+            chosen = { width: w, height: h, ...fc, mipCount: mips };
+            break;
+          }
+        }
+        if (chosen) break;
+      }
+
+      // Pass 2: exact match against single-mip (base level only)
+      if (!chosen) {
+        for (const [w, h] of dimPairs) {
+          for (const fc of fmtCandidates) {
+            if (expectedMipChainBytes(w, h, 1, fc.format) === pixelBytes) {
+              chosen = { width: w, height: h, ...fc, mipCount: 1 };
+              break;
+            }
+          }
+          if (chosen) break;
+        }
+      }
+
+      // Pass 3: conservative fallback when fmt is a known compressed Smilebit code and base level fits
+      if (!chosen && b9 !== 0x00 && (fmtByte === 0x05 || fmtByte === 0x06 || fmtByte === 0x07)) {
+        const [w, h] = dimPairs[0];
+        const fc = fmtCandidates[0];
+        if (fc && expectedMipChainBytes(w, h, 1, fc.format) <= pixelBytes) {
+          chosen = { width: w, height: h, ...fc, mipCount: mips };
+        }
+      }
+
+      if (!chosen) continue;
+
+      const idx = startIndex + entries.length;
+      const texIdHex = texId.toString(16).toUpperCase().padStart(8, '0');
+      const level0Bytes = estimatePixelByteLength(chosen.width, chosen.height, chosen.format);
+      const params: DecodeParams = {
+        width: chosen.width,
+        height: chosen.height,
+        pixelFormat: chosen.format,
+        pixelOffset: dataStart,
+        pixelByteLength: level0Bytes,
+        paletteOffset: 0,
+        paletteFormat: 'BGRA8888',
+        paletteEntries: 256,
+        swizzleMode: chosen.swizzle,
+        clutOrder: 'linear',
+        dxtBlockSwap: false,
+        ps2AlphaScale: false,
+        flipY: false,
+        littleEndian: true,
+        nibbleSwap4Bit: false,
+      };
+      const fmtHex = fmtByte.toString(16).toUpperCase().padStart(2, '0');
+      const b9Hex = b9.toString(16).toUpperCase().padStart(2, '0');
+      entries.push(
+        buildEntryFromParams(
+          archiveId,
+          archiveName,
+          buffer,
+          idx,
+          `${baseName}_${texIdHex}_${String(idx).padStart(2, '0')}_${chosen.label.toLowerCase()}`,
+          'TXRB',
+          chunk.start,
+          0x20,
+          chosen.mipCount,
+          params,
+          `JSRF MULT/NORM (${texIdHex}) · ${chosen.label}${chosen.swizzle === 'xbox_morton' ? ' · Morton' : ''} @ ${formatHexOffset(dataStart)} · fmt=0x${fmtHex}/0x${b9Hex}`
+        )
+      );
+      consumedRanges.push([chunk.start, chunk.end]);
+    }
+  };
+
+  visit(0, bytes.length, 0);
+  return { entries, consumedRanges, sectionCount: topChunks.length };
+}
+
 /**
  * Primary archive parser: scans a TXB (or TM2/DDS/GIM/XPR0/BIN) buffer through all
  * supported container detectors and falls back to Manual Decode Mode with smart
@@ -2270,7 +2565,17 @@ export async function parseArchiveBuffer(
     detectedTypes.add(`XPR0 (${xprRes.entries.length})`);
   }
 
-  // 2. Scan Smilebit / Sega original Xbox TXRB banks (GunValkyrie / Panzer Dragoon Orta)
+  // 2. Scan Smilebit Jet Set Radio Future MULT/NORM texture banks (e.g. Akumu.dat)
+  if (textures.length === 0) {
+    const multRes = scanXboxMultNorm(buffer, bytes, view, archiveId, name, baseName, textures.length);
+    if (multRes.entries.length > 0) {
+      textures.push(...multRes.entries);
+      consumed.push(...multRes.consumedRanges);
+      detectedTypes.add(`MULT/NORM (${multRes.entries.length})`);
+    }
+  }
+
+  // 3. Scan Smilebit / Sega original Xbox TXRB banks (GunValkyrie / Panzer Dragoon Orta)
   if (textures.length === 0) {
     const txrbRes = scanXboxTxrb(buffer, bytes, view, archiveId, name, baseName, textures.length);
     if (txrbRes.entries.length > 0) {

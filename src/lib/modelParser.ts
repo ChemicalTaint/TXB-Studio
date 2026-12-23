@@ -2002,11 +2002,107 @@ function detectGmdbNodeTable(
 }
 
 /**
+ * Distinguish D3DPT_TRIANGLESTRIP (GunValkyrie / PDO GMDB/MDLB) from
+ * D3DPT_TRIANGLELIST (Jet Set Radio Future MDLB, verified on Akumu.dat: 0,1,2 1,3,2 4,5,6 5,7,6).
+ */
+function detectGmdbIndexTopology(
+  view: DataView,
+  ibOff: number,
+  count: number
+): 'triangles' | 'tristrip' {
+  if (count < 6) return 'triangles';
+  const sample = Math.min(count, 600);
+  let restartCount = 0;
+  let interiorStitchPairs = 0; // a === b INSIDE a 3-index aligned triple (k % 3 !== 2)
+  let boundaryRepeats = 0; // a === b across triangle boundary (k % 3 === 2), common in (0,1,2)(2,1,3) lists
+  let bounceTriplets = 0; // idx[k] === idx[k+2]
+  let seqSteps = 0;
+  let adjacentPairs = 0;
+
+  for (let i = 0; i < sample; i++) {
+    const a = view.getUint16(ibOff + i * 2, true);
+    if (a === 0xffff) {
+      restartCount++;
+      continue;
+    }
+    if (i + 1 < sample) {
+      const b = view.getUint16(ibOff + (i + 1) * 2, true);
+      if (b !== 0xffff) {
+        adjacentPairs++;
+        if (a === b) {
+          if (i % 3 === 2) boundaryRepeats++;
+          else interiorStitchPairs++;
+        } else if (Math.abs(a - b) === 1) {
+          seqSteps++;
+        }
+      }
+    }
+    if (i + 2 < sample) {
+      const b = view.getUint16(ibOff + (i + 1) * 2, true);
+      const c = view.getUint16(ibOff + (i + 2) * 2, true);
+      if (b !== 0xffff && c !== 0xffff && a === c && a !== b) {
+        bounceTriplets++;
+      }
+    }
+  }
+
+  // Strip restart sentinels or non-multiple-of-3 count strongly indicate a triangle strip
+  if (restartCount > 0 || count % 3 !== 0) return 'tristrip';
+
+  // Check aligned triples for triangle-list validity (0% degenerate triangles)
+  const triples = Math.floor(sample / 3);
+  let badTriples = 0;
+  for (let t = 0; t < triples; t++) {
+    const a = view.getUint16(ibOff + t * 6, true);
+    const b = view.getUint16(ibOff + t * 6 + 2, true);
+    const c = view.getUint16(ibOff + t * 6 + 4, true);
+    if (a === b || b === c || a === c) badTriples++;
+  }
+  const badTripleFrac = triples > 0 ? badTriples / triples : 1;
+
+  // Check triangle-list quad patterns:
+  //   Pattern A (Akumu cubes): (a, b, c) (b, d, c) => i1 === i3 && i2 === i5
+  //   Pattern B (Akumu body):  (a, b, c) (c, b, d) => i2 === i3 && i1 === i4
+  const quads = Math.floor(sample / 6);
+  let quadMatches = 0;
+  for (let q = 0; q < quads; q++) {
+    const i0 = view.getUint16(ibOff + q * 12, true);
+    const i1 = view.getUint16(ibOff + q * 12 + 2, true);
+    const i2 = view.getUint16(ibOff + q * 12 + 4, true);
+    const i3 = view.getUint16(ibOff + q * 12 + 6, true);
+    const i4 = view.getUint16(ibOff + q * 12 + 8, true);
+    const i5 = view.getUint16(ibOff + q * 12 + 10, true);
+    const validFirst = i0 !== i1 && i1 !== i2 && i0 !== i2;
+    const validSecond = i3 !== i4 && i4 !== i5 && i3 !== i5;
+    if (
+      validFirst &&
+      validSecond &&
+      ((i1 === i3 && i2 === i5) || (i2 === i3 && i1 === i4))
+    ) {
+      quadMatches++;
+    }
+  }
+  const quadFrac = quads > 0 ? quadMatches / quads : 0;
+  const seqFrac = adjacentPairs > 0 ? seqSteps / adjacentPairs : 0;
+  const interiorStitchFrac = adjacentPairs > 0 ? interiorStitchPairs / adjacentPairs : 0;
+  const bounceFrac = sample > 2 ? bounceTriplets / (sample - 2) : 0;
+
+  if (badTripleFrac === 0 && interiorStitchPairs === 0) {
+    if (quadFrac >= 0.3 || boundaryRepeats > 0) return 'triangles';
+    if (seqFrac < 0.5 || bounceFrac >= 0.08) return 'triangles';
+  }
+  if (interiorStitchFrac >= 0.01 || badTripleFrac >= 0.02 || seqFrac >= 0.55) {
+    return 'tristrip';
+  }
+  return badTripleFrac === 0 ? 'triangles' : 'tristrip';
+}
+
+/**
  * Parse Smilebit Xbox GMDB and MDLB model archives:
  *   GMDB: 0x00 "GMDB", u32 rootOffset (0x20), u32 groupCount, u32 nodeCount, u32 tailOffset
  *   MDLB: 0x00 "MDLB", u32 nodeCount,         u32 groupCount, u32 flags,     (rootOffset = 0x10)
  * Both share the 0x80-byte node struct (meshPtr, matPtr, bounding sphere, TRS, t60/t64 stack),
- * 0x20-byte D3D8 FVF draw headers, and uint16 D3DPT_TRIANGLESTRIP index buffers.
+ * 0x20-byte D3D8 FVF draw headers, and uint16 D3DPT_TRIANGLESTRIP or D3DPT_TRIANGLELIST index buffers.
  */
 function parseSmilebitGmdb(name: string, buffer: ArrayBuffer): ModelArchive | null {
   const bytes = new Uint8Array(buffer);
@@ -2064,7 +2160,7 @@ function parseSmilebitGmdb(name: string, buffer: ArrayBuffer): ModelArchive | nu
           ? Math.min(scanEnd, activeHeaders[i + 1].headerOffset)
           : scanEnd;
 
-      // Exact GMDB index buffer pointer verified on gn.mdb: p2 + 0x20, count = c2
+      // Exact GMDB index buffer pointer verified on gn.mdb: p2 + 0x20 (GMDB) or + 0x10 (MDLB), count = c2
       let idxOffset: number | null = null;
       let idxCount = 0;
       let topology: 'triangles' | 'tristrip' = 'triangles';
@@ -2081,9 +2177,7 @@ function parseSmilebitGmdb(name: string, buffer: ArrayBuffer): ModelArchive | nu
       ) {
         idxOffset = exactIbOff;
         idxCount = h.count2;
-        // Smilebit Xbox GMDB/MDLB FVF draw blocks store D3DPT_TRIANGLESTRIP index streams
-        // (verified on gn.mdb, ac2.mdb, and ev_kelly_lev3.mdb)
-        topology = 'tristrip';
+        topology = detectGmdbIndexTopology(view, exactIbOff, h.count2);
       } else {
         const idx = findGmdbIndexBuffer(view, nextBound, vbEnd, h.vertexCount);
         if (idx) {
@@ -2184,9 +2278,8 @@ function parseSmilebitGmdb(name: string, buffer: ArrayBuffer): ModelArchive | nu
     return null;
   }
 
-  const subMeshes: ParsedSubMesh[] = [];
-  const candidates: DetectedMeshCandidate[] = [];
-  const slotNames: string[] = [];
+  const rawSubMeshes: ParsedSubMesh[] = [];
+  const rawCandidates: DetectedMeshCandidate[] = [];
 
   items.forEach((it, i) => {
     const probe: MeshProbeParams = {
@@ -2206,7 +2299,7 @@ function parseSmilebitGmdb(name: string, buffer: ArrayBuffer): ModelArchive | nu
     };
     const built = buildSubMeshGeometryData(buffer, probe);
     const label = it.nodeIndex !== undefined ? `Node ${it.nodeIndex}` : `Mesh ${i + 1}`;
-    subMeshes.push({
+    rawSubMeshes.push({
       id: `${name}_gmdb_${i}_${Math.random().toString(36).slice(2, 7)}`,
       name: label,
       materialSlot: i,
@@ -2218,21 +2311,98 @@ function parseSmilebitGmdb(name: string, buffer: ArrayBuffer): ModelArchive | nu
       status: built.warning ? 'warning' : 'ok',
       statusNote:
         built.warning ??
-        `${magic} ${it.stride}B FVF @ ${formatHexOffset(it.vertexOffset)}${it.sourceHeaderOffset !== null ? ` (hdr ${formatHexOffset(it.sourceHeaderOffset)})` : ''}${it.worldMatrix ? ' · node xform' : ''}`,
+        `${magic} ${it.stride}B FVF @ ${formatHexOffset(it.vertexOffset)}${it.sourceHeaderOffset !== null ? ` (hdr ${formatHexOffset(it.sourceHeaderOffset)})` : ''}${it.topology === 'triangles' ? ' · list' : ' · strip'}${it.worldMatrix ? ' · node xform' : ''}`,
       isModified: false,
       nodeIndex: it.nodeIndex,
       worldMatrix: it.worldMatrix,
     });
-    slotNames.push(`Slot ${i} · ${label}`);
-    candidates.push({
-      label: `${formatHexOffset(it.vertexOffset)} · ${it.vertexCount}v · ${it.stride}B${it.normOff !== null ? ' N' : ''}${it.uvOff !== null ? ' UV' : ''}${it.indexOffset !== null ? ` · ${it.indexCount}i (${Math.round(it.coverage * 100)}% cov)` : ''}`,
+    rawCandidates.push({
+      label: `${formatHexOffset(it.vertexOffset)} · ${it.vertexCount}v · ${it.stride}B${it.normOff !== null ? ' N' : ''}${it.uvOff !== null ? ' UV' : ''}${it.indexOffset !== null ? ` · ${it.indexCount}i (${it.topology === 'triangles' ? 'L' : 'S'}, ${Math.round(it.coverage * 100)}% cov)` : ''}`,
       confidence: Math.min(1, it.score / 16),
       probe: { ...probe },
     });
   });
 
+  // Detect JSRF-style pre-transformed world-space MDLB models (verified on Akumu.dat):
+  // node.pos stores absolute bind-pose coordinates AND mesh vertices already sit at node.pos,
+  // so accumulating parent matrices double-translates limbs (e.g. wrist Y=86.6 instead of 8.6).
+  let isPreTransformedWorld = false;
+  if (nodeTable && nodeTable.confidence >= 0.6) {
+    let matchesNodePos = 0;
+    let closerToAccumWorld = 0;
+    let compared = 0;
+    for (let i = 0; i < rawSubMeshes.length; i++) {
+      const sm = rawSubMeshes[i];
+      if (sm.nodeIndex === undefined || !sm.bounds) continue;
+      const node = nodeTable.nodes.find((n) => n.index === sm.nodeIndex);
+      if (!node) continue;
+      const posLen = Math.hypot(node.pos[0], node.pos[1], node.pos[2]);
+      if (posLen < 1.0) continue;
+      compared++;
+      const c = sm.bounds.center;
+      const dPos = Math.hypot(c[0] - node.pos[0], c[1] - node.pos[1], c[2] - node.pos[2]);
+      const dWorld = Math.hypot(
+        c[0] - node.worldMatrix[12],
+        c[1] - node.worldMatrix[13],
+        c[2] - node.worldMatrix[14]
+      );
+      if (dPos < 1.5) matchesNodePos++;
+      if (dWorld + 0.5 < dPos) closerToAccumWorld++;
+    }
+    if (compared >= 3 && matchesNodePos >= 3 && matchesNodePos / compared >= 0.6 && closerToAccumWorld < matchesNodePos) {
+      isPreTransformedWorld = true;
+    }
+  }
+
+  let subMeshes: ParsedSubMesh[] = [];
+  let candidates: DetectedMeshCandidate[] = [];
+  let skippedHelpers = 0;
+  let transformedCount = 0;
+
+  const isUnitBoneHelper = (sm: ParsedSubMesh): boolean => {
+    if (sm.vertexCount !== 24 || sm.probe.indexCount !== 36 || !sm.bounds) return false;
+    const [sx, sy, sz] = sm.bounds.size;
+    return (
+      sx >= 0.85 && sx <= 1.25 &&
+      sy >= 0.85 && sy <= 1.25 &&
+      sz >= 0.85 && sz <= 1.25
+    );
+  };
+  const helperCount = isPreTransformedWorld ? rawSubMeshes.filter(isUnitBoneHelper).length : 0;
+  const hasLargeMesh = rawSubMeshes.some((sm) => sm.vertexCount >= 80);
+  const filterHelpers = isPreTransformedWorld && helperCount >= 3 && hasLargeMesh;
+
+  const slotNames: string[] = [];
+  for (let i = 0; i < rawSubMeshes.length; i++) {
+    const sm = rawSubMeshes[i];
+    if (filterHelpers && isUnitBoneHelper(sm)) {
+      skippedHelpers++;
+      continue;
+    }
+    const nextSlot = subMeshes.length;
+    if (isPreTransformedWorld) {
+      sm.worldMatrix = undefined;
+      sm.nodeIndex = undefined;
+      if (sm.statusNote) {
+        sm.statusNote = sm.statusNote.replace(' · node xform', ' · world-space');
+      }
+    } else if (sm.worldMatrix) {
+      transformedCount++;
+    }
+    sm.materialSlot = nextSlot;
+    subMeshes.push(sm);
+    candidates.push(rawCandidates[i]);
+    slotNames.push(`Slot ${nextSlot} · ${sm.name}`);
+  }
+
+  if (subMeshes.length === 0) {
+    subMeshes = rawSubMeshes;
+    candidates = rawCandidates;
+    rawSubMeshes.forEach((sm, idx) => slotNames.push(`Slot ${idx} · ${sm.name}`));
+  }
+
   const skeletonNodes: SkeletonNodeInfo[] | undefined =
-    nodeTable && nodeTable.confidence >= 0.6
+    !isPreTransformedWorld && nodeTable && nodeTable.confidence >= 0.6
       ? nodeTable.nodes.map((n) => ({
           index: n.index,
           parentIndex: n.parentIndex,
@@ -2244,10 +2414,20 @@ function parseSmilebitGmdb(name: string, buffer: ArrayBuffer): ModelArchive | nu
       : undefined;
 
   const totalTris = subMeshes.reduce((s, m) => s + m.triangleCount, 0);
-  const transformedCount = items.filter((it) => it.worldMatrix).length;
+  const listCount = subMeshes.filter((m) => m.probe.topology === 'triangles').length;
   const magicHex = Array.from(bytes.subarray(0, 4))
     .map((b) => b.toString(16).toUpperCase().padStart(2, '0'))
     .join(' ');
+
+  const notes = [
+    `Smilebit ${magic}: root=${formatHexOffset(rootOffset)}, groups=${groupCount}, nodes=${nodeCount}, tail=${formatHexOffset(tailOffset)}${nodeTable ? ` (node stride ${formatHexOffset(nodeTable.stride)}, conf ${Math.round(nodeTable.confidence * 100)}%)` : ''}.`,
+    `Extracted ${subMeshes.length} mesh${subMeshes.length === 1 ? '' : 'es'} (${totalTris.toLocaleString()} tris${fvfHeaders.length >= 2 ? ' via D3DFVF draw headers' : ' via unit-normal stream scan'}${listCount === subMeshes.length ? ', triangle list' : listCount > 0 ? `, ${listCount} list / ${subMeshes.length - listCount} strip` : ', triangle strip'}${transformedCount > 0 ? `, ${transformedCount} node transforms applied` : ''}).`,
+  ];
+  if (isPreTransformedWorld) {
+    notes.push(
+      `World-space MDLB detected: vertices already sit at bind-pose coordinates (stacked node transforms bypassed${skippedHelpers > 0 ? `, ${skippedHelpers} unit-box bone helpers hidden` : ''}).`
+    );
+  }
 
   return {
     id: `mdl_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
@@ -2268,10 +2448,7 @@ function parseSmilebitGmdb(name: string, buffer: ArrayBuffer): ModelArchive | nu
       detectedPointers: collectHeaderPointers(view, byteLen),
       asciiHints: extractAsciiHints(bytes, Math.min(byteLen, 0x1000)),
       candidates,
-      notes: [
-        `Smilebit ${magic}: root=${formatHexOffset(rootOffset)}, groups=${groupCount}, nodes=${nodeCount}, tail=${formatHexOffset(tailOffset)}${nodeTable ? ` (node stride ${formatHexOffset(nodeTable.stride)}, conf ${Math.round(nodeTable.confidence * 100)}%)` : ''}.`,
-        `Extracted ${subMeshes.length} mesh${subMeshes.length === 1 ? '' : 'es'} (${totalTris.toLocaleString()} tris${fvfHeaders.length >= 2 ? ' via D3DFVF draw headers' : ' via unit-normal stream scan'}${transformedCount > 0 ? `, ${transformedCount} node transforms applied` : ''}).`,
-      ],
+      notes,
     },
   };
 }
@@ -2399,6 +2576,116 @@ function parseSmilebitMdbp(name: string, buffer: ArrayBuffer): ModelArchive[] | 
   return parsed.length > 0 ? parsed : null;
 }
 
+export function isMultNormBuffer(buffer: ArrayBuffer): boolean {
+  if (buffer.byteLength < 0x30) return false;
+  const b = new Uint8Array(buffer, 0, 4);
+  return (
+    (b[0] === 0x4d && b[1] === 0x55 && b[2] === 0x4c && b[3] === 0x54) || // "MULT"
+    (b[0] === 0x4e && b[1] === 0x4f && b[2] === 0x52 && b[3] === 0x4d) // "NORM"
+  );
+}
+
+/**
+ * Recursively walk Smilebit JSRF MULT/NORM linked 0x10-byte descriptor chains
+ * (verified on Akumu.dat: [0] NORM textures, [1] NORM containing 16 MDLB models)
+ * and unpack all embedded MDLB/GMDB sub-models.
+ */
+export function extractMultNormModels(name: string, buffer: ArrayBuffer): ModelArchive[] | null {
+  if (!isMultNormBuffer(buffer)) return null;
+  const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+  const byteLen = buffer.byteLength;
+
+  const entries: { start: number; end: number; magic: 'MDLB' | 'GMDB' }[] = [];
+  const visited = new Set<number>();
+
+  const walk = (baseOff: number, limitEnd: number, depth: number) => {
+    if (depth > 4 || baseOff + 0x20 > limitEnd || visited.has(baseOff)) return;
+    visited.add(baseOff);
+
+    const m0 = bytes[baseOff];
+    const m1 = bytes[baseOff + 1];
+    const m2 = bytes[baseOff + 2];
+    const m3 = bytes[baseOff + 3];
+    const isMult = m0 === 0x4d && m1 === 0x55 && m2 === 0x4c && m3 === 0x54;
+    const isNorm = m0 === 0x4e && m1 === 0x4f && m2 === 0x52 && m3 === 0x4d;
+    if (!isMult && !isNorm) return;
+
+    const count = view.getUint32(baseOff + 0x04, true);
+    if (count === 0 || count > 2048) return;
+
+    let descOff = baseOff + 0x10;
+    for (let i = 0; i < count && descOff + 0x10 <= limitEnd; i++) {
+      const dataRel = view.getUint32(descOff, true);
+      const nextRel = view.getUint32(descOff + 4, true);
+      const dataSize = view.getUint32(descOff + 8, true);
+
+      const start = baseOff + dataRel;
+      const end = Math.min(limitEnd, start + dataSize);
+
+      if (dataRel >= 0x10 && dataSize >= 0x10 && start + 0x10 <= limitEnd && end > start) {
+        const cm0 = bytes[start];
+        const cm1 = bytes[start + 1];
+        const cm2 = bytes[start + 2];
+        const cm3 = bytes[start + 3];
+        const childIsContainer =
+          (cm0 === 0x4d && cm1 === 0x55 && cm2 === 0x4c && cm3 === 0x54) ||
+          (cm0 === 0x4e && cm1 === 0x4f && cm2 === 0x52 && cm3 === 0x4d);
+
+        if (childIsContainer) {
+          walk(start, end, depth + 1);
+        } else if (end - start >= 0x40) {
+          const isMdlb = cm0 === 0x4d && cm1 === 0x44 && cm2 === 0x4c && cm3 === 0x42;
+          const isGmdb = cm0 === 0x47 && cm1 === 0x4d && cm2 === 0x44 && cm3 === 0x42;
+          if (isMdlb || isGmdb) {
+            const validMagic = isValidEmbeddedModelHeader(bytes, view, start, end);
+            if (validMagic) {
+              entries.push({ start, end, magic: validMagic });
+            } else if (isMdlb) {
+              const nodeCount = view.getUint32(start + 0x04, true);
+              const groupCount = view.getUint32(start + 0x08, true);
+              const flags = view.getUint32(start + 0x0c, true);
+              if (nodeCount >= 1 && nodeCount <= 512 && groupCount <= 64 && flags <= 0x10000) {
+                entries.push({ start, end, magic: 'MDLB' });
+              }
+            }
+          }
+        }
+      }
+
+      if (i + 1 >= count || nextRel === 0) break;
+      const nextDesc = baseOff + nextRel;
+      if (nextDesc <= descOff || nextDesc + 0x10 > limitEnd) break;
+      descOff = nextDesc;
+    }
+  };
+
+  walk(0, byteLen, 0);
+  if (entries.length === 0) return null;
+
+  const baseStem = getRawStem(name);
+  const baseNormStem = normalizeAssetStem(name);
+  const parsed: ModelArchive[] = [];
+
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    const slice = buffer.slice(e.start, e.end);
+    const label = entries.length > 1 ? `${name} [${i + 1}/${entries.length}]` : name;
+    const sub = parseSmilebitGmdb(label, slice);
+    if (!sub) continue;
+    sub.stem = baseStem;
+    sub.normalizedStem = baseNormStem;
+    const triTotal = sub.subMeshes.reduce((s, m) => s + m.triangleCount, 0);
+    sub.summary = `${e.magic} (${i + 1}/${entries.length}) · ${sub.subMeshes.length} mesh${sub.subMeshes.length === 1 ? '' : 'es'} · ${triTotal.toLocaleString()} tris`;
+    sub.diagnostics.notes.unshift(
+      `JSRF MULT/NORM bundle: ${name} (part ${i + 1}/${entries.length} @ ${formatHexOffset(e.start)}..${formatHexOffset(e.end)}, ${e.end - e.start} bytes).`
+    );
+    parsed.push(sub);
+  }
+
+  return parsed.length > 0 ? parsed : null;
+}
+
 export async function parseModelArchives(
   name: string,
   buffer: ArrayBuffer,
@@ -2406,6 +2693,8 @@ export async function parseModelArchives(
 ): Promise<ModelArchive[]> {
   const mdbp = parseSmilebitMdbp(name, buffer);
   if (mdbp) return mdbp;
+  const multModels = extractMultNormModels(name, buffer);
+  if (multModels) return multModels;
   return [await parseModelArchive(name, buffer, isSample)];
 }
 

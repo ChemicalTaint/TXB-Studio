@@ -347,7 +347,7 @@ export const ModelViewerView: React.FC<ModelViewerViewProps> = ({
           </div>
 
           <p className="mt-5 text-[11px] font-mono text-ink-dim">
-            Accepts .mdb · .mdp · .mtb · .txb · .obj (processed locally in browser)
+            Accepts .mdb · .mdp · .mtb · .dat · .txb · .obj (processed locally in browser)
           </p>
         </div>
       </main>
